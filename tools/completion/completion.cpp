@@ -8,6 +8,7 @@
 
 #include <clocale>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <fstream>
@@ -524,7 +525,20 @@ int llama_completion(int argc, char ** argv) {
         }
     }
 
+    std::ofstream token_dump;
+    const char * token_dump_path = std::getenv("LLAMA_DUMP_TOKENS");
+    if (token_dump_path && *token_dump_path) {
+        token_dump.open(token_dump_path, std::ios::binary);
+        if (!token_dump) {
+            LOG_ERR("%s: failed to open token dump '%s'\n", __func__, token_dump_path);
+            return 1;
+        }
+    }
+
     if (llama_model_has_encoder(model)) {
+        if (token_dump.is_open()) {
+            token_dump.write(reinterpret_cast<const char *>(embd_inp.data()), embd_inp.size()*sizeof(int32_t));
+        }
         common_batch batch = common_batch_get_one(ctx, embd_inp);
 
         if (llama_process(ctx, LLAMA_PROCESS_TYPE_ENCODE, batch.get())) {
@@ -697,6 +711,14 @@ int llama_completion(int argc, char ** argv) {
                 if ((int) embd.size() == params.n_batch) {
                     break;
                 }
+            }
+        }
+
+        if (token_dump.is_open() && !embd.empty()) {
+            token_dump.write(reinterpret_cast<const char *>(embd.data()), embd.size()*sizeof(int32_t));
+            if (!token_dump) {
+                LOG_ERR("%s: failed to write token dump '%s'\n", __func__, token_dump_path);
+                return 1;
             }
         }
 
@@ -944,6 +966,14 @@ int llama_completion(int argc, char ** argv) {
         llama_state_save_file(ctx, path_session.c_str(), session_tokens.data(), session_tokens.size());
         LOG_INF("saved final session to %s, n_tokens = %zu\n", path_session.data(), session_tokens.size());
 
+    }
+
+    if (token_dump.is_open()) {
+        token_dump.close();
+        if (!token_dump) {
+            LOG_ERR("%s: failed to close token dump '%s'\n", __func__, token_dump_path);
+            return 1;
+        }
     }
 
     LOG("\n\n");
