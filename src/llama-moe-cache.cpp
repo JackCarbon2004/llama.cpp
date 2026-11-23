@@ -185,8 +185,10 @@ struct moe_cache_lru {
     // a zero slot is used at most once per token, a miss that does not get one is cached instead
     // returns false if the ids select more distinct experts than there are slots
     template <typename F>
+    // advance: false for a lookup of a layer that shares the experts of an earlier layer (the passes of a looped layer),
+    // so the half-life stays in tokens; il is then the earlier, canonical layer, whose keys and slot map are shared
     bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
-            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
+            std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit, bool advance = true) {
         fills.clear();
         cpu.clear();
         n_hit = 0;
@@ -282,7 +284,9 @@ struct moe_cache_lru {
             move(s, class_of(key));
             fills.push_back({ e, s });
         }
-        clock[il] += n_tokens;
+        if (advance) {
+            clock[il] += n_tokens;
+        }
         return true;
     }
 };
@@ -345,6 +349,7 @@ struct llama_moe_cache::impl {
 
     struct layer {
         int32_t ig = -1;                    // -1 if the layer is not cached
+        int32_t canon = -1;                 // the first layer with the same expert tensors (itself if none): its keys and slots
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
         ggml_tensor * slot_map_cpu = nullptr; // looked up in place of slot_map by the graphs with a CPU part, if cpu_share > 0, its data is not used
         ggml_tensor * cpu_map  = nullptr;   // I32 [1, n_expert] in host memory, if cpu_share > 0
@@ -420,9 +425,24 @@ struct llama_moe_cache::impl {
         }
 
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
+        // a layer whose expert tensors are those of an earlier layer (the unrolled passes of a looped layer, e.g. inkling2_loop)
+        // shares that layer's keys and slots: the same expert is cached once, and a later pass hits what an earlier one loaded
+        std::vector<int32_t> aliases;
+        std::vector<int32_t> canon_group(model.layers.size(), -1);
         for (size_t il = 0; il < model.layers.size(); ++il) {
             auto experts = llama_moe_cache_layer_experts(model.layers[il]);
             if (experts.empty() || !std::all_of(experts.begin(), experts.end(), llama_moe_cache_is_host_weight)) {
+                continue;
+            }
+            int32_t canon = (int32_t) il;
+            for (size_t jl = 0; jl < il && canon == (int32_t) il; ++jl) {
+                if (layers[jl].canon == (int32_t) jl && llama_moe_cache_layer_experts(model.layers[jl]) == experts) {
+                    canon = (int32_t) jl;
+                }
+            }
+            layers[il].canon = canon;
+            if (canon != (int32_t) il) {
+                aliases.push_back((int32_t) il);
                 continue;
             }
             const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return ggml_backend_get_device(d.backend) == model.dev_layer(il); });
@@ -438,6 +458,7 @@ struct llama_moe_cache::impl {
                 it->ref = experts;
             }
             it->layers.push_back(il);
+            canon_group[il] = (int32_t) (it - groups.begin());
             for (const ggml_tensor * t : experts) {
                 it->host_bytes         += ggml_nbytes(t);
                 devices[id].host_bytes += ggml_nbytes(t);
@@ -518,6 +539,12 @@ struct llama_moe_cache::impl {
             n_tensors[g.id] += g.ref.size()*(1 + g.layers.size());
             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
         }
+        for (int32_t il : aliases) {
+            const int32_t ig = canon_group[layers[il].canon];
+            if (ig >= 0 && groups[ig].n_slots > 0) {
+                n_tensors_host += n_zero > 0 ? 3 : 1;
+            }
+        }
         if (n_tensors_host == 0) {
             throw std::runtime_error("MoE cache is too small to hold the experts of one token");
         }
@@ -582,6 +609,29 @@ struct llama_moe_cache::impl {
                 }
             }
             devices[g.id].buf_size += alloc_size(g, g.n_slots);
+        }
+        for (int32_t il : aliases) {
+            layer & l = layers[il];
+            const layer & c = layers[l.canon];
+            if (c.ig < 0) {
+                continue;
+            }
+            const group & g = groups[c.ig];
+            l.ig      = c.ig;
+            l.experts = c.experts;
+            l.slot_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+            ggml_format_name(l.slot_map, "moe_cache.slot_map-%d", il);
+            layer_of[l.slot_map] = { il, false };
+            buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
+            if (n_zero > 0) {
+                l.slot_map_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                ggml_format_name(l.slot_map_cpu, "moe_cache.slot_map_cpu-%d", il);
+                layer_of[l.slot_map_cpu] = { il, true };
+                buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map_cpu), alignment_host);
+                l.cpu_map = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                ggml_format_name(l.cpu_map, "moe_cache.cpu_map-%d", il);
+                buf_host_size += GGML_PAD(ggml_nbytes(l.cpu_map), alignment_host);
+            }
         }
 
         // with no_alloc, dummy buffers are attached so the memory use can still be measured, see llama_context::memory_breakdown
@@ -817,7 +867,8 @@ struct llama_moe_cache::impl {
             return (size_t) (acc >> 16);
         };
         size_t n_hit = 0;
-        if (!g.lru.plan(il, ids.data(), ids.size(), sel->src[0]->ne[1], n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        const int32_t ic = l.canon >= 0 ? l.canon : il; // a looped layer's later passes use the keys and slots of its first
+        if (!g.lru.plan(ic, ids.data(), ids.size(), sel->src[0]->ne[1], n_used, n_zero, n_cpu, fills, cpu, n_hit, ic == il)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (has_cpu) {
@@ -856,7 +907,7 @@ struct llama_moe_cache::impl {
         st.bytes  += bytes;
 
         // the next copy synchronizes the backend before it changes the slot map again
-        ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
+        ggml_backend_tensor_set_async(backend, dst, layers[ic].slot_map->data, 0, ggml_nbytes(l.slot_map));
 
         return true;
     }
