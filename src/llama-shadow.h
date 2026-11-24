@@ -15,8 +15,8 @@ struct llama_shadow_params {
     int32_t   n_threads         = 4;
     uint32_t  n_ctx             = 0;   // 0 = model n_ctx_train
     uint32_t  n_ubatch          = 512;
-    ggml_type type_k            = GGML_TYPE_F32;
-    ggml_type type_v            = GGML_TYPE_F32;
+    ggml_type type_k            = GGML_TYPE_F32; // GGML_TYPE_COUNT = auto (F16 for F16 weights, else F32)
+    ggml_type type_v            = GGML_TYPE_F32; // GGML_TYPE_COUNT = auto
     bool      keep_full_outputs = false; // copy full [T, V, E] logits and softmax probs
 
     ggml_backend_sched_eval_callback cb_eval    = nullptr;
@@ -71,6 +71,10 @@ public:
     LLAMA_API size_t vram_weights_bytes() const;
     LLAMA_API size_t vram_kv_bytes()      const;
     LLAMA_API size_t vram_compute_bytes() const;
+    LLAMA_API ggml_type weight_type()     const;
+    LLAMA_API ggml_type kv_type_k()       const;
+    LLAMA_API ggml_type kv_type_v()       const;
+    LLAMA_API bool      uses_pinned_staging() const;
 
 private:
     struct impl;

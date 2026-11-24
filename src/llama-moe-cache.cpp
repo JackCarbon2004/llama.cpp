@@ -14,6 +14,7 @@
 #include <cstring>
 #include <deque>
 #include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -30,10 +31,14 @@ struct moe_cache_prefetch_slot {
 };
 
 struct moe_cache_prefetch_stats {
-    size_t issued = 0;
-    size_t used   = 0;
-    size_t waits  = 0;
-    size_t reuse_waits = 0;
+    size_t  issued             = 0;
+    size_t  used               = 0;
+    size_t  waits              = 0;
+    size_t  reuse_waits        = 0;
+    size_t  bytes              = 0;
+    size_t  demand_evictions   = 0;
+    size_t  prefetch_evictions = 0;
+    int64_t sync_wait_us       = 0;
 };
 
 struct moe_cache_hint {
@@ -197,8 +202,9 @@ struct moe_cache_lru {
         return res;
     }
 
-    void replace(int32_t il, int32_t e, int32_t s, int c) {
-        if (key_of[s] >= 0) {
+    bool replace(int32_t il, int32_t e, int32_t s, int c) {
+        const bool evicted = key_of[s] >= 0;
+        if (evicted) {
             slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
         } else {
             n_filled++;
@@ -206,6 +212,7 @@ struct moe_cache_lru {
         key_of[s] = make_key(il, e);
         slot_map[il][e] = s;
         move(s, c);
+        return evicted;
     }
 
     void consume(int32_t s, ggml_backend_t backend, moe_cache_prefetch_stats & stats) {
@@ -327,7 +334,9 @@ struct moe_cache_lru {
                 s = victim(il, UINT64_MAX);
                 GGML_ASSERT(s >= 0 && prefetched[s].batch);
                 auto & batch = prefetched[s].batch;
+                const int64_t t0 = ggml_time_us();
                 ggml_backend_event_synchronize(batch->event.get());
+                stats.sync_wait_us += ggml_time_us() - t0;
                 batch->joined = true;
                 stats.reuse_waits++;
             }
@@ -340,7 +349,9 @@ struct moe_cache_lru {
                 }
                 batch.reset();
             }
-            replace(il, e, s, class_of(make_key(il, e)));
+            if (replace(il, e, s, class_of(make_key(il, e)))) {
+                stats.demand_evictions++;
+            }
             fills.push_back({ e, s });
         }
         if (advance) {
@@ -379,6 +390,305 @@ static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
         ggml_backend_buffer_is_host(t->buffer);
 }
 
+}
+
+//
+// llama_moe_hint_queue
+//
+
+llama_moe_hint_queue::llama_moe_hint_queue(const llama_moe_hint_queue_config & cfg) {
+    configure(cfg);
+}
+
+void llama_moe_hint_queue::configure(const llama_moe_hint_queue_config & cfg) {
+    std::lock_guard<std::mutex> lock(mtx_);
+    cfg_ = cfg;
+    cfg_.capacity = std::max<size_t>(1, cfg_.capacity);
+    cfg_.lead     = std::max<size_t>(1, cfg_.lead);
+    active_epoch_ = cfg_.initial_epoch;
+
+    uint32_t max_slot = 0;
+    for (uint32_t s : cfg_.schedule_target_slot) {
+        max_slot = std::max(max_slot, s);
+    }
+    slot_to_visit_.assign(cfg_.schedule_target_slot.empty() ? 0 : (size_t) max_slot + 1, -1);
+    for (size_t v = 0; v < cfg_.schedule_target_slot.size(); ++v) {
+        slot_to_visit_[cfg_.schedule_target_slot[v]] = (int32_t) v;
+    }
+
+    inbox_.clear();
+    inbox_.reserve(std::min<size_t>(cfg_.capacity, 1024));
+    timeline_.clear();
+    has_last_ord_ = false;
+    last_ord_     = -1;
+
+    prod_submitted_         = 0;
+    prod_accepted_          = 0;
+    prod_empty_hints_       = 0;
+    prod_rejected_epoch_    = 0;
+    prod_rejected_range_    = 0;
+    prod_rejected_overflow_ = 0;
+    prod_canceled_inbox_    = 0;
+
+    sched_stats_ = {};
+    sched_stats_.lead_sum_by_visit.assign(cfg_.schedule_target_slot.size(), 0);
+    sched_stats_.lead_count_by_visit.assign(cfg_.schedule_target_slot.size(), 0);
+}
+
+bool llama_moe_hint_queue::validate_hint(const llama_moe_hint & h) const {
+    const int32_t n_vis = (int32_t) cfg_.schedule_target_slot.size();
+    if (n_vis <= 0 || cfg_.n_expert <= 0 || cfg_.n_expert_used <= 0) {
+        return false;
+    }
+    if (h.pos < 0 || h.visit < 0 || h.visit >= n_vis) {
+        return false;
+    }
+    if (h.target_slot != (int32_t) cfg_.schedule_target_slot[h.visit]) {
+        return false;
+    }
+    if (h.ids.size() > (size_t) cfg_.n_expert_used) {
+        return false;
+    }
+    if (!h.scores.empty() && h.scores.size() != h.ids.size()) {
+        return false;
+    }
+    for (int32_t id : h.ids) {
+        if (id < 0 || id >= cfg_.n_expert) {
+            return false;
+        }
+    }
+    for (float s : h.scores) {
+        if (!std::isfinite(s)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool llama_moe_hint_queue::submit(llama_moe_hint hint) {
+    if (hint.submit_us == 0) {
+        hint.submit_us = ggml_time_us();
+    }
+    std::lock_guard<std::mutex> lock(mtx_);
+    prod_submitted_++;
+    if (hint.epoch != active_epoch_) {
+        prod_rejected_epoch_++;
+        return false;
+    }
+    if (!validate_hint(hint)) {
+        prod_rejected_range_++;
+        return false;
+    }
+    if (inbox_.size() >= cfg_.capacity) {
+        prod_rejected_overflow_++;
+        return false;
+    }
+    if (hint.ids.empty()) {
+        prod_empty_hints_++;
+    }
+    inbox_.push_back(std::move(hint));
+    prod_accepted_++;
+    return true;
+}
+
+size_t llama_moe_hint_queue::submit_batch(std::vector<llama_moe_hint> hints) {
+    const int64_t now = ggml_time_us();
+    size_t accepted = 0;
+    std::lock_guard<std::mutex> lock(mtx_);
+    for (auto & hint : hints) {
+        if (hint.submit_us == 0) {
+            hint.submit_us = now;
+        }
+        prod_submitted_++;
+        if (hint.epoch != active_epoch_) {
+            prod_rejected_epoch_++;
+            continue;
+        }
+        if (!validate_hint(hint)) {
+            prod_rejected_range_++;
+            continue;
+        }
+        if (inbox_.size() >= cfg_.capacity) {
+            prod_rejected_overflow_++;
+            continue;
+        }
+        if (hint.ids.empty()) {
+            prod_empty_hints_++;
+        }
+        inbox_.push_back(std::move(hint));
+        prod_accepted_++;
+        accepted++;
+    }
+    return accepted;
+}
+
+int32_t llama_moe_hint_queue::visit_of_slot(int32_t target_slot) const {
+    if (target_slot < 0 || (size_t) target_slot >= slot_to_visit_.size()) {
+        return -1;
+    }
+    return slot_to_visit_[target_slot];
+}
+
+uint64_t llama_moe_hint_queue::active_epoch() const {
+    std::lock_guard<std::mutex> lock(mtx_);
+    return active_epoch_;
+}
+
+void llama_moe_hint_queue::drain(uint64_t epoch, int32_t cur_pos, int32_t cur_visit, int32_t cur_slot, int64_t now_us) {
+    const int32_t n_vis = (int32_t) cfg_.schedule_target_slot.size();
+    if (n_vis <= 0 || cur_pos < 0 || cur_visit < 0 || cur_visit >= n_vis ||
+            (int32_t) cfg_.schedule_target_slot[cur_visit] != cur_slot) {
+        return;
+    }
+
+    std::vector<llama_moe_hint> drained;
+    uint64_t cur_active_epoch = 0;
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        cur_active_epoch = active_epoch_;
+        drained.swap(inbox_);
+    }
+
+    const int64_t cur_ord = (int64_t) cur_pos * n_vis + cur_visit;
+
+    // Retire passed destinations and measure submit/issue-to-need timing for cur_ord
+    bool cur_had_issued_hint = false;
+    for (auto it = timeline_.begin(); it != timeline_.end() && it->first <= cur_ord; ) {
+        if (it->first < cur_ord) {
+            if (!it->second.issued) {
+                sched_stats_.retired_passed++;
+            }
+        } else {
+            if (it->second.issued) {
+                cur_had_issued_hint = true;
+                sched_stats_.dest_had_hint++;
+                sched_stats_.need_matched_count++;
+                sched_stats_.submit_to_need_us_sum += std::max<int64_t>(0, now_us - it->second.hint.submit_us);
+                sched_stats_.issue_to_need_us_sum  += std::max<int64_t>(0, now_us - it->second.first_issue_us);
+            } else {
+                sched_stats_.retired_passed++;
+            }
+        }
+        it = timeline_.erase(it);
+    }
+
+    if (has_last_ord_) {
+        sched_stats_.dest_seen++;
+        if (!cur_had_issued_hint) {
+            sched_stats_.dest_missed_deadline++;
+        }
+    }
+    has_last_ord_ = true;
+    last_ord_     = cur_ord;
+
+    for (auto & h : drained) {
+        if (h.epoch != epoch || h.epoch != cur_active_epoch) {
+            sched_stats_.retired_epoch++;
+            continue;
+        }
+        const int64_t dest_ord = (int64_t) h.pos * n_vis + h.visit;
+        if (dest_ord <= cur_ord) {
+            sched_stats_.retired_late++;
+            continue;
+        }
+        auto it = timeline_.find(dest_ord);
+        if (it == timeline_.end()) {
+            timeline_entry entry;
+            entry.hint = std::move(h);
+            timeline_.emplace(dest_ord, std::move(entry));
+        } else if (h.generation > it->second.hint.generation) {
+            it->second.hint = std::move(h);
+            sched_stats_.superseded++;
+        } else {
+            sched_stats_.ignored_stale_gen++;
+        }
+    }
+}
+
+void llama_moe_hint_queue::collect_to_issue(int32_t cur_pos, int32_t cur_visit, int64_t now_us, std::vector<issued_hint> & out) {
+    out.clear();
+    const int32_t n_vis = (int32_t) cfg_.schedule_target_slot.size();
+    if (n_vis <= 0 || cur_pos < 0 || cur_visit < 0 || cur_visit >= n_vis) {
+        return;
+    }
+
+    const int64_t cur_ord = (int64_t) cur_pos * n_vis + cur_visit;
+    for (size_t d = 1; d <= cfg_.lead; ++d) {
+        const int64_t dest_ord = cur_ord + (int64_t) d;
+        auto it = timeline_.find(dest_ord);
+        if (it == timeline_.end()) {
+            // Sparse gap: do NOT pull later destinations forward.
+            sched_stats_.gaps++;
+            continue;
+        }
+        timeline_entry & entry = it->second;
+        if (entry.issued && entry.hint.generation <= entry.issued_gen) {
+            continue;
+        }
+
+        std::vector<int32_t> filtered;
+        filtered.reserve(entry.hint.ids.size());
+        const bool use_gate = cfg_.gate > 0.0f && entry.hint.scores.size() == entry.hint.ids.size();
+        for (size_t i = 0; i < entry.hint.ids.size(); ++i) {
+            if (!use_gate || entry.hint.scores[i] >= cfg_.gate) {
+                filtered.push_back(entry.hint.ids[i]);
+            }
+        }
+
+        if (!entry.issued) {
+            entry.issued           = true;
+            entry.first_issue_lead = d;
+            entry.first_issue_us   = now_us;
+            sched_stats_.issued_hints++;
+            sched_stats_.lead_sum   += d;
+            sched_stats_.lead_count += 1;
+            if ((size_t) entry.hint.visit < sched_stats_.lead_sum_by_visit.size()) {
+                sched_stats_.lead_sum_by_visit[entry.hint.visit]   += d;
+                sched_stats_.lead_count_by_visit[entry.hint.visit] += 1;
+            }
+        }
+        entry.issued_gen = entry.hint.generation;
+
+        if (cfg_.discard_hints) {
+            sched_stats_.discarded_hints++;
+            continue;
+        }
+        if (!filtered.empty()) {
+            out.push_back({
+                entry.hint.target_slot,
+                entry.hint.visit,
+                entry.hint.pos,
+                d,
+                std::move(filtered),
+            });
+        }
+    }
+}
+
+void llama_moe_hint_queue::reset(uint64_t new_epoch) {
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        active_epoch_ = new_epoch;
+        prod_canceled_inbox_ += inbox_.size();
+        inbox_.clear();
+    }
+    sched_stats_.canceled_reset += timeline_.size();
+    timeline_.clear();
+    has_last_ord_ = false;
+    last_ord_     = -1;
+}
+
+llama_moe_hint_queue_stats llama_moe_hint_queue::stats() const {
+    llama_moe_hint_queue_stats s = sched_stats_;
+    std::lock_guard<std::mutex> lock(mtx_);
+    s.submitted         = prod_submitted_;
+    s.accepted          = prod_accepted_;
+    s.empty_hints       = prod_empty_hints_;
+    s.rejected_epoch    = prod_rejected_epoch_;
+    s.rejected_range    = prod_rejected_range_;
+    s.rejected_overflow = prod_rejected_overflow_;
+    s.canceled_reset   += prod_canceled_inbox_;
+    return s;
 }
 
 struct llama_moe_cache::impl {
@@ -458,6 +768,16 @@ struct llama_moe_cache::impl {
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
 
+    enum class prefetch_mode_t {
+        NONE,
+        REPLAY,
+        LIVE,
+    };
+
+    bool no_alloc_ = false;
+    prefetch_mode_t prefetch_mode = prefetch_mode_t::NONE;
+    bool prefetch_uploader_ready = false;
+
     std::unique_ptr<FILE, decltype(&fclose)> prefetch_file{nullptr, fclose};
     std::deque<moe_cache_hint> hints;
     size_t prefetch_lead = 1;
@@ -466,6 +786,11 @@ struct llama_moe_cache::impl {
     bool prefetch_enabled = false;
     moe_cache_prefetch_stats prefetch_stats;
     std::vector<moe_cache_lru::fill> prefetch_fills;
+
+    llama_moe_hint_queue live_queue;
+    llama_moe_cache_ubatch_info ubatch_info;
+    std::vector<llama_moe_hint_queue::issued_hint> live_issued;
+    mutable bool stats_logged = false;
 
     // slot maps in host memory
     ggml_context_ptr ctx_host;
@@ -476,7 +801,7 @@ struct llama_moe_cache::impl {
     ggml_context_ptr ctx_views;
 
     impl(const llama_model & model, bool no_alloc, const std::vector<ggml_backend_t> & backends, const std::vector<ggml_backend_buffer_type_t> & bufts, size_t size, float cpu_share) :
-            n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)) {
+            n_expert_used(model.hparams.n_expert_used_max()), layers(model.layers.size()), cpu_share(std::clamp(cpu_share, 0.0f, 1.0f)), no_alloc_(no_alloc) {
         for (size_t i = 0; i < backends.size(); ++i) {
             const auto dev_type = ggml_backend_dev_type(ggml_backend_get_device(backends[i]));
             if (dev_type == GGML_BACKEND_DEVICE_TYPE_GPU || dev_type == GGML_BACKEND_DEVICE_TYPE_IGPU) {
@@ -747,7 +1072,7 @@ struct llama_moe_cache::impl {
         }
 
         if (prefetch_path) {
-            init_prefetch(prefetch_path, no_alloc);
+            init_prefetch_replay(prefetch_path, no_alloc);
         }
 
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
@@ -836,18 +1161,31 @@ struct llama_moe_cache::impl {
         return true;
     }
 
-    void init_prefetch(const char * path, bool no_alloc) {
+    bool init_prefetch_uploader(bool no_alloc, size_t lead_override = 0) {
         if (no_alloc) {
-            return;
+            return false;
         }
-        if (const char * lead = getenv("LLAMA_MOE_CACHE_LEAD"); lead && *lead) {
+        if (prefetch_uploader_ready) {
+            if (lead_override > 0) {
+                prefetch_lead = lead_override;
+            }
+            return true;
+        }
+
+        if (lead_override > 0) {
+            if (lead_override > LLAMA_MAX_LAYERS) {
+                LLAMA_LOG_WARN("llama_moe_cache: prefetch disabled (lead must be 1 to %d)\n", LLAMA_MAX_LAYERS);
+                return false;
+            }
+            prefetch_lead = lead_override;
+        } else if (const char * lead = getenv("LLAMA_MOE_CACHE_LEAD"); lead && *lead) {
             char * end = nullptr;
             const long value = std::strtol(lead, &end, 10);
             if (*end || value < 1 || value > LLAMA_MAX_LAYERS) {
                 LLAMA_LOG_WARN("llama_moe_cache: prefetch disabled (LLAMA_MOE_CACHE_LEAD must be 1 to %d)\n", LLAMA_MAX_LAYERS);
-                return;
+                return false;
             }
-            prefetch_lead = value;
+            prefetch_lead = (size_t) value;
         }
 
         for (device & d : devices) {
@@ -867,13 +1205,7 @@ struct llama_moe_cache::impl {
         }
         if (std::none_of(devices.begin(), devices.end(), [](const device & d) { return bool(d.prefetch_backend); })) {
             LLAMA_LOG_WARN("llama_moe_cache: prefetch disabled (no CUDA cache device with events)\n");
-            return;
-        }
-
-        prefetch_file.reset(fopen(path, "rb"));
-        if (!prefetch_file || !read_prefetch_header(prefetch_file.get())) {
-            stop_prefetch("cannot read MCT1 header");
-            return;
+            return false;
         }
 
         bool pageable = false;
@@ -887,16 +1219,148 @@ struct llama_moe_cache::impl {
             for (int32_t il : g.layers) {
                 layer & l = layers[il];
                 l.prefetch_slots.assign(g.lru.n_expert, g.lru.empty);
+                if (g.lru.slot_map[il] != nullptr) {
+                    std::copy_n(g.lru.slot_map[il], g.lru.n_expert, l.prefetch_slots.data());
+                }
                 g.lru.slot_map[il] = l.prefetch_slots.data();
                 for (const ggml_tensor * w : l.experts) {
                     pageable |= host_buft == nullptr || ggml_backend_buffer_get_type(w->buffer) != host_buft;
                 }
             }
         }
-        prefetch_enabled = true;
-        LLAMA_LOG_INFO("llama_moe_cache: prefetch enabled, lead = %zu lookups\n", prefetch_lead);
+        prefetch_uploader_ready = true;
         if (pageable) {
             LLAMA_LOG_WARN("llama_moe_cache: some prefetch sources are outside CUDA_Host; pageable copies can limit overlap\n");
+        }
+        return true;
+    }
+
+    void init_prefetch_replay(const char * path, bool no_alloc) {
+        if (!init_prefetch_uploader(no_alloc)) {
+            return;
+        }
+        prefetch_file.reset(fopen(path, "rb"));
+        if (!prefetch_file || !read_prefetch_header(prefetch_file.get())) {
+            stop_prefetch("cannot read MCT1 header");
+            return;
+        }
+        prefetch_mode    = prefetch_mode_t::REPLAY;
+        prefetch_enabled = true;
+        LLAMA_LOG_INFO("llama_moe_cache: replay prefetch enabled, lead = %zu lookups\n", prefetch_lead);
+    }
+
+    bool init_live_prefetch(const llama_moe_hint_queue_config & cfg) {
+        if (no_alloc_) {
+            return false;
+        }
+        if (prefetch_mode == prefetch_mode_t::REPLAY) {
+            LLAMA_LOG_WARN("llama_moe_cache: live prefetch not enabled (LLAMA_MOE_CACHE_PREFETCH replay is active)\n");
+            return false;
+        }
+        if (cpu_share > 0.0f) {
+            LLAMA_LOG_WARN("llama_moe_cache: live prefetch requires uploads-only cache (cpu_share == 0)\n");
+            return false;
+        }
+        if (cfg.schedule_target_slot.empty()) {
+            LLAMA_LOG_WARN("llama_moe_cache: live prefetch disabled (empty schedule)\n");
+            return false;
+        }
+        for (uint32_t slot : cfg.schedule_target_slot) {
+            if (slot >= layers.size() || layers[slot].ig < 0) {
+                LLAMA_LOG_WARN("llama_moe_cache: live prefetch disabled (layer slot %u is not cached)\n", slot);
+                return false;
+            }
+        }
+        if (!init_prefetch_uploader(no_alloc_, cfg.lead)) {
+            return false;
+        }
+        llama_moe_hint_queue_config resolved = cfg;
+        resolved.lead = prefetch_lead;
+        live_queue.configure(resolved);
+        prefetch_mode    = prefetch_mode_t::LIVE;
+        prefetch_enabled = true;
+        LLAMA_LOG_INFO("llama_moe_cache: live prefetch enabled, lead = %zu lookups, queue_cap = %zu, gate = %.4f, discard = %d\n",
+            prefetch_lead, resolved.capacity, resolved.gate, resolved.discard_hints ? 1 : 0);
+        return true;
+    }
+
+    void reset_live_hints(uint64_t new_epoch) {
+        live_queue.reset(new_epoch);
+        // Release reservation protection for pending prefetches while keeping CUDA events alive for safe synchronization.
+        for (group & g : groups) {
+            for (auto & slot : g.lru.prefetched) {
+                slot.lookup = 0;
+            }
+        }
+    }
+
+    bool issue_hint_upload(const group & current_group, int32_t current_layer, int32_t target_layer,
+            const std::vector<int32_t> & hint_ids, uint64_t dest_lookup) {
+        if (target_layer < 0 || (size_t) target_layer >= layers.size() || layers[target_layer].ig < 0) {
+            return true;
+        }
+        const int32_t il = layers[target_layer].canon;
+        const layer & l = layers[il];
+        group & g = groups[l.ig];
+        device & d = devices[g.id];
+        if (g.lru.prefetched.empty()) {
+            return true;
+        }
+
+        prefetch_fills.clear();
+        std::shared_ptr<moe_cache_prefetch_batch> batch;
+        for (int32_t e : hint_ids) {
+            if (e < 0 || e >= g.lru.n_expert || g.lru.slot_map[il][e] < g.n_slots) {
+                continue;
+            }
+            const int32_t s = g.lru.victim(&g == &current_group ? current_layer : -1, prefetch_lookup);
+            if (s < 0) {
+                break;
+            }
+            if (!batch) {
+                ggml_backend_event_ptr event(ggml_backend_event_new(ggml_backend_get_device(d.backend)));
+                if (!event) {
+                    return false;
+                }
+                batch = std::make_shared<moe_cache_prefetch_batch>();
+                batch->event = std::move(event);
+            }
+            const float crf = g.lru.decayed_crf(il, g.lru.make_key(il, e));
+            const int c = crf < 1.0f ? 0 : std::min(moe_cache_lru::n_class - 1, (int) std::log2(crf));
+            // Reusing an expired slot is ordered after its old upload on the same stream.
+            if (g.lru.replace(il, e, s, c)) {
+                prefetch_stats.prefetch_evictions++;
+            }
+            g.lru.prefetched[s] = {batch, dest_lookup};
+            prefetch_fills.push_back({e, s});
+        }
+        if (prefetch_fills.empty()) {
+            return true;
+        }
+
+        // On another device, earlier graph splits can still read the bank.
+        if (current_group.id != g.id) {
+            ggml_backend_event_record(d.prefetch_ready.get(), d.backend);
+            ggml_backend_event_wait(d.prefetch_backend.get(), d.prefetch_ready.get());
+        }
+        std::sort(prefetch_fills.begin(), prefetch_fills.end(),
+                [](const moe_cache_lru::fill & a, const moe_cache_lru::fill & b) { return a.expert < b.expert; });
+        const size_t bytes = upload(d.prefetch_backend.get(), l, g, prefetch_fills);
+        ggml_backend_event_record(batch->event.get(), d.prefetch_backend.get());
+        prefetch_stats.issued += prefetch_fills.size();
+        prefetch_stats.bytes  += bytes;
+        return true;
+    }
+
+    void issue_live_prefetch(const group & current_group, int32_t current_layer, int32_t cur_pos, int32_t cur_visit, int64_t now_us) {
+        live_queue.collect_to_issue(cur_pos, cur_visit, now_us, live_issued);
+        for (const auto & item : live_issued) {
+            if (!issue_hint_upload(current_group, current_layer, item.target_slot, item.ids, prefetch_lookup + item.lead)) {
+                LLAMA_LOG_WARN("llama_moe_cache: live prefetch stopped at lookup %llu (CUDA event unavailable)\n",
+                    (unsigned long long) prefetch_lookup);
+                prefetch_mode = prefetch_mode_t::NONE;
+                return;
+            }
         }
     }
 
@@ -960,54 +1424,10 @@ struct llama_moe_cache::impl {
         }
         for (size_t i = 0; i < hints.size(); ++i) {
             const moe_cache_hint & hint = hints[i];
-            const int32_t il = layers[hint.layer].canon;
-            const layer & l = layers[il];
-            group & g = groups[l.ig];
-            device & d = devices[g.id];
-            if (g.lru.prefetched.empty()) {
-                continue;
+            if (!issue_hint_upload(current_group, current_layer, hint.layer, hint.ids, prefetch_lookup + i + 1)) {
+                stop_prefetch("CUDA event unavailable");
+                return;
             }
-
-            prefetch_fills.clear();
-            std::shared_ptr<moe_cache_prefetch_batch> batch;
-            for (int32_t e : hint.ids) {
-                if (g.lru.slot_map[il][e] < g.n_slots) {
-                    continue;
-                }
-                const int32_t s = g.lru.victim(&g == &current_group ? current_layer : -1, prefetch_lookup);
-                if (s < 0) {
-                    break;
-                }
-                if (!batch) {
-                    ggml_backend_event_ptr event(ggml_backend_event_new(ggml_backend_get_device(d.backend)));
-                    if (!event) {
-                        stop_prefetch("CUDA event unavailable");
-                        return;
-                    }
-                    batch = std::make_shared<moe_cache_prefetch_batch>();
-                    batch->event = std::move(event);
-                }
-                const float crf = g.lru.decayed_crf(il, g.lru.make_key(il, e));
-                const int c = crf < 1.0f ? 0 : std::min(moe_cache_lru::n_class - 1, (int) std::log2(crf));
-                // Reusing an expired slot is ordered after its old upload on the same stream.
-                g.lru.replace(il, e, s, c);
-                g.lru.prefetched[s] = {batch, prefetch_lookup + i + 1};
-                prefetch_fills.push_back({e, s});
-            }
-            if (prefetch_fills.empty()) {
-                continue;
-            }
-
-            // On another device, earlier graph splits can still read the bank.
-            if (current_group.id != g.id) {
-                ggml_backend_event_record(d.prefetch_ready.get(), d.backend);
-                ggml_backend_event_wait(d.prefetch_backend.get(), d.prefetch_ready.get());
-            }
-            std::sort(prefetch_fills.begin(), prefetch_fills.end(),
-                    [](const moe_cache_lru::fill & a, const moe_cache_lru::fill & b) { return a.expert < b.expert; });
-            upload(d.prefetch_backend.get(), l, g, prefetch_fills);
-            ggml_backend_event_record(batch->event.get(), d.prefetch_backend.get());
-            prefetch_stats.issued += prefetch_fills.size();
         }
     }
 
@@ -1023,7 +1443,9 @@ struct llama_moe_cache::impl {
                 ggml_backend_synchronize(d.prefetch_backend.get());
             }
         }
-        log_stats();
+        if (!stats_logged) {
+            log_stats();
+        }
         if (trace != nullptr) {
             fclose(trace);
         }
@@ -1158,8 +1580,18 @@ struct llama_moe_cache::impl {
             write_trace(il, n_used);
         }
 
-        if (prefetch_file) {
+        if (prefetch_mode == prefetch_mode_t::REPLAY && prefetch_file) {
             match_hint(il);
+        }
+
+        int32_t live_visit = -1;
+        int64_t live_now_us = 0;
+        if (prefetch_mode == prefetch_mode_t::LIVE && ubatch_info.single_decode) {
+            live_visit = live_queue.visit_of_slot(il);
+            if (live_visit >= 0) {
+                live_now_us = ggml_time_us();
+                live_queue.drain(ubatch_info.epoch, ubatch_info.pos, live_visit, il, live_now_us);
+            }
         }
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
@@ -1171,8 +1603,11 @@ struct llama_moe_cache::impl {
         };
         size_t n_hit = 0;
         const int32_t ic = l.canon >= 0 ? l.canon : il; // a looped layer's later passes use the keys and slots of its first
+        const bool prefetch_clock_active =
+            (prefetch_mode == prefetch_mode_t::REPLAY && bool(prefetch_file)) ||
+            (prefetch_mode == prefetch_mode_t::LIVE);
         if (!g.lru.plan(ic, ids.data(), ids.size(), sel->src[0]->ne[1], n_used, n_zero, n_cpu, fills, cpu, n_hit, ic == il,
-                backend, prefetch_file ? prefetch_lookup : UINT64_MAX, prefetch_stats)) {
+                backend, prefetch_clock_active ? prefetch_lookup : UINT64_MAX, prefetch_stats)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
         }
         if (has_cpu) {
@@ -1202,8 +1637,13 @@ struct llama_moe_cache::impl {
         }
         ggml_backend_tensor_set_async(backend, dst, map, 0, ggml_nbytes(l.slot_map));
 
-        if (prefetch_file) {
+        if (prefetch_mode == prefetch_mode_t::REPLAY && prefetch_file) {
             issue_prefetch(g, ic);
+            prefetch_lookup++;
+        } else if (prefetch_mode == prefetch_mode_t::LIVE) {
+            if (live_visit >= 0) {
+                issue_live_prefetch(g, ic, ubatch_info.pos, live_visit, live_now_us);
+            }
             prefetch_lookup++;
         }
         return true;
@@ -1229,6 +1669,7 @@ struct llama_moe_cache::impl {
     }
 
     void log_stats() const {
+        stats_logged = true;
         auto log = [](const char * name, const stats & st) {
             const size_t n = st.hits + st.misses;
             if (n == 0) {
@@ -1240,9 +1681,43 @@ struct llama_moe_cache::impl {
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
         if (prefetch_enabled) {
-            LLAMA_LOG_INFO("llama_moe_cache: prefetch: issued = %zu, used = %zu, wasted = %zu, demand batch waits = %zu, slot reuse waits = %zu, demand misses = %zu\n",
+            LLAMA_LOG_INFO("llama_moe_cache: prefetch: issued = %zu, used = %zu, wasted = %zu, demand batch waits = %zu, slot reuse waits = %zu, sync wait = %.3f ms, demand misses = %zu, prefetch uploaded = %.2f MiB, evictions = %zu (demand %zu, prefetch %zu)\n",
                 prefetch_stats.issued, prefetch_stats.used, prefetch_stats.issued - prefetch_stats.used, prefetch_stats.waits,
-                prefetch_stats.reuse_waits, stats_small.misses + stats_large.misses);
+                prefetch_stats.reuse_waits, prefetch_stats.sync_wait_us / 1000.0,
+                stats_small.misses + stats_large.misses, prefetch_stats.bytes / 1024.0 / 1024.0,
+                prefetch_stats.demand_evictions + prefetch_stats.prefetch_evictions,
+                prefetch_stats.demand_evictions, prefetch_stats.prefetch_evictions);
+        }
+        if (prefetch_mode == prefetch_mode_t::LIVE) {
+            const auto qs = live_queue.stats();
+            const double mean_lead = qs.lead_count > 0 ? (double) qs.lead_sum / qs.lead_count : 0.0;
+            const double mean_sub_ms = qs.need_matched_count > 0 ? (double) qs.submit_to_need_us_sum / (1000.0 * qs.need_matched_count) : 0.0;
+            const double mean_iss_ms = qs.need_matched_count > 0 ? (double) qs.issue_to_need_us_sum  / (1000.0 * qs.need_matched_count) : 0.0;
+            LLAMA_LOG_INFO("llama_moe_cache: live_hints: submitted = %zu, accepted = %zu, empty = %zu, rejected = %zu (epoch %zu, range %zu, overflow %zu), superseded = %zu, retired_late = %zu, retired_passed = %zu, canceled = %zu\n",
+                qs.submitted, qs.accepted, qs.empty_hints,
+                qs.rejected_epoch + qs.rejected_range + qs.rejected_overflow,
+                qs.rejected_epoch, qs.rejected_range, qs.rejected_overflow,
+                qs.superseded, qs.retired_late, qs.retired_passed, qs.canceled_reset);
+            LLAMA_LOG_INFO("llama_moe_cache: live_hints: issued_hints = %zu, discarded = %zu, gaps = %zu, dest_seen = %zu, had_hint = %zu, missed_deadline = %zu, mean_lead = %.2f, submit_to_need = %.3f ms, issue_to_need = %.3f ms\n",
+                qs.issued_hints, qs.discarded_hints, qs.gaps, qs.dest_seen, qs.dest_had_hint, qs.dest_missed_deadline,
+                mean_lead, mean_sub_ms, mean_iss_ms);
+            if (!qs.lead_count_by_visit.empty() && qs.lead_count > 0) {
+                std::string per_visit;
+                for (size_t v = 0; v < qs.lead_count_by_visit.size(); ++v) {
+                    if (v > 0) {
+                        per_visit += ",";
+                    }
+                    char buf[24];
+                    if (qs.lead_count_by_visit[v] > 0) {
+                        snprintf(buf, sizeof(buf), "%.2f", (double) qs.lead_sum_by_visit[v] / qs.lead_count_by_visit[v]);
+                    } else {
+                        snprintf(buf, sizeof(buf), "-");
+                    }
+                    per_visit += buf;
+                }
+                LLAMA_LOG_INFO("llama_moe_cache: live_hints: mean_lead_by_visit[%zu] = %s\n",
+                    qs.lead_count_by_visit.size(), per_visit.c_str());
+            }
         }
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
@@ -1340,6 +1815,46 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
     return pimpl->copy_experts(backend, w, dst, e, last);
+}
+
+bool llama_moe_cache::init_live_prefetch(const llama_moe_hint_queue_config & cfg) {
+    return pimpl->init_live_prefetch(cfg);
+}
+
+bool llama_moe_cache::is_live_prefetch_enabled() const {
+    return pimpl->prefetch_mode == impl::prefetch_mode_t::LIVE;
+}
+
+bool llama_moe_cache::is_replay_prefetch_enabled() const {
+    return pimpl->prefetch_mode == impl::prefetch_mode_t::REPLAY;
+}
+
+bool llama_moe_cache::is_layer_cached(int32_t il) const {
+    return il >= 0 && (size_t) il < pimpl->layers.size() && pimpl->layers[il].ig >= 0;
+}
+
+bool llama_moe_cache::submit_hint(llama_moe_hint hint) {
+    return pimpl->live_queue.submit(std::move(hint));
+}
+
+size_t llama_moe_cache::submit_hints(std::vector<llama_moe_hint> hints) {
+    return pimpl->live_queue.submit_batch(std::move(hints));
+}
+
+void llama_moe_cache::reset_live_hints(uint64_t new_epoch) {
+    pimpl->reset_live_hints(new_epoch);
+}
+
+void llama_moe_cache::set_ubatch_info(const llama_moe_cache_ubatch_info & info) {
+    pimpl->ubatch_info = info;
+}
+
+llama_moe_hint_queue_stats llama_moe_cache::live_hint_stats() const {
+    return pimpl->live_queue.stats();
+}
+
+void llama_moe_cache::log_stats() const {
+    pimpl->log_stats();
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {

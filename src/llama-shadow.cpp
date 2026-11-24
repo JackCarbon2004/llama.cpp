@@ -46,6 +46,15 @@ struct llama_shadow::impl {
     size_t vram_kv      = 0;
     size_t vram_compute = 0;
 
+    ggml_type kv_type_k = GGML_TYPE_F32;
+    ggml_type kv_type_v = GGML_TYPE_F32;
+
+    // Pinned host staging buffer for compact route_ids / route_scores readback (single-token fast path)
+    ggml_backend_buffer_ptr staging_buf;
+    void *                  staging_ptr          = nullptr;
+    size_t                  staging_bytes        = 0;
+    bool                    staging_pinned       = false;
+
     impl(const std::string & gguf_path, const llama_shadow_params & p) : params(p) {
         llama_model_params mparams = llama_model_default_params();
         mparams.n_gpu_layers = params.n_gpu_layers;
@@ -135,9 +144,14 @@ struct llama_shadow::impl {
             backend_buft.push_back(buft);
         }
 
+        const ggml_type auto_kv_type =
+            (model_raw->tok_embd && model_raw->tok_embd->type == GGML_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        kv_type_k = params.type_k == GGML_TYPE_COUNT ? auto_kv_type : params.type_k;
+        kv_type_v = params.type_v == GGML_TYPE_COUNT ? auto_kv_type : params.type_v;
+
         llama_memory_params mem_params = {
-            /*.type_k    =*/ params.type_k,
-            /*.type_v    =*/ params.type_v,
+            /*.type_k    =*/ kv_type_k,
+            /*.type_v    =*/ kv_type_v,
             /*.swa_full  =*/ false,
             /*.ctx_type  =*/ LLAMA_CONTEXT_TYPE_DEFAULT,
             /*.mem_other =*/ nullptr,
@@ -146,6 +160,24 @@ struct llama_shadow::impl {
         memory.reset(model_raw->create_memory(mem_params, cparams));
         if (!memory) {
             throw std::runtime_error("llama_shadow: failed to create KV cache memory");
+        }
+
+        // Allocate pinned host staging buffer for compact single-token [V * k] IDs + scores transfer
+        {
+            const size_t n_vis  = (size_t) shadow_model->n_visits();
+            const size_t n_used = (size_t) hparams.n_expert_used();
+            const size_t ids_b  = GGML_PAD(n_vis * n_used * sizeof(int32_t), 64);
+            const size_t scr_b  = GGML_PAD(n_vis * n_used * sizeof(float),   64);
+            staging_bytes = ids_b + scr_b;
+            if (!model_raw->devices.empty() && params.n_gpu_layers > 0) {
+                if (auto * host_buft = ggml_backend_dev_host_buffer_type(model_raw->devices[0].dev)) {
+                    staging_buf.reset(ggml_backend_buft_alloc_buffer(host_buft, staging_bytes));
+                    if (staging_buf) {
+                        staging_ptr    = ggml_backend_buffer_get_base(staging_buf.get());
+                        staging_pinned = true;
+                    }
+                }
+            }
         }
 
         const int64_t max_nodes = std::max<int64_t>(4096, (int64_t) model_raw->n_tensors() * model_raw->graph_nodes_per_tensor());
@@ -354,8 +386,18 @@ struct llama_shadow::impl {
             const size_t n_k = (size_t) nt * n_vis * n_used;
             const size_t n_e = (size_t) nt * n_vis * n_exp;
 
-            ggml_backend_tensor_get(gf_res->get_route_ids(),    out.ids.data()    + (size_t) tok_off * n_vis * n_used, 0, n_k * sizeof(int32_t));
-            ggml_backend_tensor_get(gf_res->get_route_scores(), out.scores.data() + (size_t) tok_off * n_vis * n_used, 0, n_k * sizeof(float));
+            if (nt == 1 && staging_ptr != nullptr) {
+                const size_t ids_b = GGML_PAD(n_k * sizeof(int32_t), 64);
+                int32_t * ids_stage = (int32_t *) staging_ptr;
+                float   * scr_stage = (float *)   ((uint8_t *) staging_ptr + ids_b);
+                ggml_backend_tensor_get(gf_res->get_route_ids(),    ids_stage, 0, n_k * sizeof(int32_t));
+                ggml_backend_tensor_get(gf_res->get_route_scores(), scr_stage, 0, n_k * sizeof(float));
+                std::memcpy(out.ids.data()    + (size_t) tok_off * n_vis * n_used, ids_stage, n_k * sizeof(int32_t));
+                std::memcpy(out.scores.data() + (size_t) tok_off * n_vis * n_used, scr_stage, n_k * sizeof(float));
+            } else {
+                ggml_backend_tensor_get(gf_res->get_route_ids(),    out.ids.data()    + (size_t) tok_off * n_vis * n_used, 0, n_k * sizeof(int32_t));
+                ggml_backend_tensor_get(gf_res->get_route_scores(), out.scores.data() + (size_t) tok_off * n_vis * n_used, 0, n_k * sizeof(float));
+            }
             if (params.keep_full_outputs) {
                 ggml_backend_tensor_get(gf_res->get_route_logits(), out.logits.data() + (size_t) tok_off * n_vis * n_exp, 0, n_e * sizeof(float));
                 ggml_backend_tensor_get(gf_res->get_route_probs(),  out.probs.data()  + (size_t) tok_off * n_vis * n_exp, 0, n_e * sizeof(float));
@@ -403,3 +445,7 @@ const std::string           & llama_shadow::checkpoint_sha256()    const { retur
 size_t llama_shadow::vram_weights_bytes() const { return pimpl->vram_weights; }
 size_t llama_shadow::vram_kv_bytes()      const { return pimpl->vram_kv; }
 size_t llama_shadow::vram_compute_bytes() const { return pimpl->vram_compute; }
+ggml_type llama_shadow::weight_type()     const { return pimpl->model_raw->tok_embd ? pimpl->model_raw->tok_embd->type : GGML_TYPE_F32; }
+ggml_type llama_shadow::kv_type_k()       const { return pimpl->kv_type_k; }
+ggml_type llama_shadow::kv_type_v()       const { return pimpl->kv_type_v; }
+bool      llama_shadow::uses_pinned_staging() const { return pimpl->staging_pinned; }

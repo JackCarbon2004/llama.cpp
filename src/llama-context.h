@@ -211,6 +211,9 @@ struct llama_context {
     llama_perf_context_data perf_get_data() const;
     void perf_reset();
 
+    void shadow_notify_sampled(llama_token token, llama_pos pos, llama_seq_id seq_id);
+    void log_moe_cache_stats() const;
+
     llama_memory_breakdown memory_breakdown() const;
 
     //
@@ -345,6 +348,9 @@ private:
 
     llama_memory_ptr memory;
     llama_moe_cache_ptr moe_cache;
+
+    struct shadow_controller;
+    std::unique_ptr<shadow_controller> shadow_ctrl;
 
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};

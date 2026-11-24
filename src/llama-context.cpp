@@ -10,18 +10,612 @@
 #include "llama-mmap.h"
 #include "llama-model.h"
 #include "llama-moe-cache.h"
+#include "llama-shadow.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
 #include "llama.h"
+#include "models/models.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <cmath>
+#include <condition_variable>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
+
+//
+// llama_context::shadow_controller
+//
+
+struct llama_context::shadow_controller {
+    struct job {
+        uint64_t                 epoch        = 0;
+        std::vector<llama_token> tokens;
+        std::vector<llama_pos>   pos;
+        bool                     submit_hints = false;
+        uint32_t                 generation   = 1;
+    };
+
+    llama_moe_cache *             cache = nullptr;
+    std::unique_ptr<llama_shadow> shadow;
+    std::string                   gguf_path;
+
+    bool   sync_mode     = false;
+    bool   discard_hints = false;
+    int    max_behind    = 8;
+    float  gate          = 0.0f;
+
+    // Sequence tracking on the target main/scheduler thread
+    bool        active               = true;
+    uint64_t    epoch                = 1;
+    llama_pos   next_pos             = 0;
+    bool        has_prefetched_token = false;
+    llama_token prefetched_token     = LLAMA_TOKEN_NULL;
+    llama_pos   prefetched_pos       = -1;
+    std::string disable_reason;
+
+    // Cross-thread worker state
+    std::atomic<uint64_t> active_epoch{1};
+    std::atomic<bool>     worker_failed{false};
+
+    mutable std::mutex      mtx;
+    std::condition_variable cv;
+    std::condition_variable cv_idle;
+    std::deque<job>         pending_jobs;
+    bool                    worker_busy = false;
+    bool                    stop_worker = false;
+    std::thread             worker;
+
+    // Reusable output scratch owned by the executing thread (worker in async mode, main in sync mode)
+    llama_shadow_output scratch_out;
+
+    // Telemetry (guarded by mtx or main-thread-only)
+    size_t  prefill_tokens   = 0;
+    int64_t prefill_us       = 0;
+    size_t  eval_tokens      = 0;
+    int64_t eval_us          = 0;
+    size_t  hints_submitted  = 0;
+    size_t  hints_accepted   = 0;
+    size_t  behind_drops     = 0;
+    size_t  epoch_resets     = 0;
+    int64_t hook_overhead_us = 0;
+    size_t  hook_calls       = 0;
+    mutable bool stats_logged = false;
+
+    static std::unique_ptr<shadow_controller> try_create(
+            const llama_model & target_model,
+            const llama_cparams & cparams,
+            llama_moe_cache * moe_cache) {
+        const char * path = getenv("LLAMA_SHADOW_GGUF");
+        if (!path || !*path) {
+            return nullptr;
+        }
+        if (target_model.no_alloc() || target_model.hparams.vocab_only) {
+            return nullptr;
+        }
+        if (!moe_cache) {
+            LLAMA_LOG_WARN("llama_shadow: LLAMA_SHADOW_GGUF set, but MoE cache is disabled; live shadow skipped\n");
+            return nullptr;
+        }
+        if (moe_cache->is_replay_prefetch_enabled()) {
+            LLAMA_LOG_WARN("llama_shadow: LLAMA_SHADOW_GGUF ignored while LLAMA_MOE_CACHE_PREFETCH replay is active\n");
+            return nullptr;
+        }
+        if (cparams.moe_cache_cpu_share > 0.0f) {
+            LLAMA_LOG_WARN("llama_shadow: live hints require uploads-only MoE cache (--moe-cache-cpu-share 0); disabled\n");
+            return nullptr;
+        }
+
+        auto env_bool = [](const char * name, bool def) {
+            const char * v = getenv(name);
+            return (v && *v) ? (std::atoi(v) != 0) : def;
+        };
+        auto env_int = [](const char * name, int def) {
+            const char * v = getenv(name);
+            return (v && *v) ? std::atoi(v) : def;
+        };
+        auto env_float = [](const char * name, float def) {
+            const char * v = getenv(name);
+            return (v && *v) ? std::strtof(v, nullptr) : def;
+        };
+
+        try {
+            auto ctrl = std::make_unique<shadow_controller>();
+            ctrl->cache         = moe_cache;
+            ctrl->gguf_path     = path;
+            ctrl->sync_mode     = env_bool("LLAMA_SHADOW_SYNC", false);
+            ctrl->discard_hints = env_bool("LLAMA_SHADOW_DISCARD", false);
+            ctrl->max_behind    = std::max(0, env_int("LLAMA_SHADOW_MAX_BEHIND", 8));
+            ctrl->gate          = std::max(0.0f, env_float("LLAMA_SHADOW_GATE", 0.0f));
+
+            const size_t queue_cap = (size_t) std::max(64, env_int("LLAMA_SHADOW_QUEUE_CAP", 1024));
+            const int n_threads    = std::max(1, env_int("LLAMA_SHADOW_THREADS", 2));
+
+            ggml_type kv_type = GGML_TYPE_COUNT; // auto: match shadow weight dtype
+            if (const char * kv_env = getenv("LLAMA_SHADOW_KV_TYPE"); kv_env && *kv_env) {
+                if (std::strcmp(kv_env, "f16") == 0 || std::strcmp(kv_env, "F16") == 0) {
+                    kv_type = GGML_TYPE_F16;
+                } else if (std::strcmp(kv_env, "f32") == 0 || std::strcmp(kv_env, "F32") == 0) {
+                    kv_type = GGML_TYPE_F32;
+                } else if (std::strcmp(kv_env, "auto") != 0) {
+                    LLAMA_LOG_WARN("llama_shadow: unknown LLAMA_SHADOW_KV_TYPE='%s', using auto\n", kv_env);
+                }
+            }
+
+            llama_shadow_params sp;
+            sp.n_gpu_layers      = 999;
+            sp.main_gpu          = 0;
+            sp.n_threads         = n_threads;
+            sp.n_ctx             = 0;
+            sp.n_ubatch          = 512;
+            sp.type_k            = kv_type;
+            sp.type_v            = kv_type;
+            sp.keep_full_outputs = false;
+
+            ctrl->shadow = llama_shadow::create(ctrl->gguf_path, sp);
+            auto * sh = ctrl->shadow.get();
+
+            // Validate target/shadow contract before activating live hints
+            const auto & thp = target_model.hparams;
+            if (sh->n_vocab() != (uint32_t) target_model.vocab.n_tokens()) {
+                throw std::runtime_error(format("vocab mismatch: shadow=%u target=%u",
+                        sh->n_vocab(), (uint32_t) target_model.vocab.n_tokens()));
+            }
+            if (sh->n_expert() != (int32_t) thp.n_expert) {
+                throw std::runtime_error(format("expert count mismatch: shadow=%d target=%u",
+                        sh->n_expert(), thp.n_expert));
+            }
+            if (sh->n_expert_used() != (int32_t) thp.n_expert_used_max()) {
+                throw std::runtime_error(format("expert_used mismatch: shadow=%d target=%u",
+                        sh->n_expert_used(), thp.n_expert_used_max()));
+            }
+            if (sh->n_visits() != (int32_t) thp.n_layer()) {
+                throw std::runtime_error(format("visit/layer count mismatch: shadow=%d target=%u",
+                        sh->n_visits(), thp.n_layer()));
+            }
+
+            const auto & sched_slots = sh->schedule_target_slot();
+            if (target_model.arch == LLM_ARCH_INKLING2_LOOP) {
+                const auto & tm = static_cast<const llama_model_inkling2_loop &>(target_model);
+                const uint32_t core_depth = tm.core_end - tm.core_start;
+                std::vector<uint32_t> expected;
+                expected.reserve(thp.n_layer());
+                for (uint32_t i = 0; i < tm.core_start; ++i) {
+                    expected.push_back(i);
+                }
+                for (uint32_t p = 0; p < tm.n_passes; ++p) {
+                    for (uint32_t i = tm.core_start; i < tm.core_end; ++i) {
+                        expected.push_back(p == 0 ? i : (uint32_t) tm.n_phys + (p - 1) * core_depth + (i - tm.core_start));
+                    }
+                }
+                for (uint32_t i = tm.core_end; i < (uint32_t) tm.n_phys; ++i) {
+                    expected.push_back(i);
+                }
+                if (expected != sched_slots) {
+                    throw std::runtime_error("shadow schedule_target_slot does not match inkling2_loop target schedule");
+                }
+            }
+
+            for (uint32_t slot : sched_slots) {
+                if (!moe_cache->is_layer_cached((int32_t) slot)) {
+                    throw std::runtime_error(format("target layer slot %u is not cached in llama_moe_cache", slot));
+                }
+            }
+
+            llama_moe_hint_queue_config qcfg;
+            qcfg.schedule_target_slot = sched_slots;
+            qcfg.n_expert             = sh->n_expert();
+            qcfg.n_expert_used        = sh->n_expert_used();
+            qcfg.capacity             = queue_cap;
+            qcfg.lead                 = 0; // inherit LLAMA_MOE_CACHE_LEAD (default 1)
+            qcfg.gate                 = ctrl->gate;
+            qcfg.discard_hints        = ctrl->discard_hints;
+            qcfg.initial_epoch        = ctrl->epoch;
+
+            if (!moe_cache->init_live_prefetch(qcfg)) {
+                throw std::runtime_error("llama_moe_cache::init_live_prefetch failed");
+            }
+
+            const double w_mib = sh->vram_weights_bytes() / (1024.0 * 1024.0);
+            const double k_mib = sh->vram_kv_bytes()      / (1024.0 * 1024.0);
+            const double c_mib = sh->vram_compute_bytes() / (1024.0 * 1024.0);
+            LLAMA_LOG_INFO("llama_shadow: enabled from '%s' (mode=%s, discard=%d, gate=%.4f, max_behind=%d, weights=%s, kv=%s/%s, pinned_staging=%d)\n",
+                    ctrl->gguf_path.c_str(),
+                    ctrl->sync_mode ? "blocking" : "async",
+                    ctrl->discard_hints ? 1 : 0,
+                    ctrl->gate,
+                    ctrl->max_behind,
+                    ggml_type_name(sh->weight_type()),
+                    ggml_type_name(sh->kv_type_k()),
+                    ggml_type_name(sh->kv_type_v()),
+                    sh->uses_pinned_staging() ? 1 : 0);
+            LLAMA_LOG_INFO("llama_shadow: VRAM = %.2f MiB (weights %.2f, kv %.2f, compute %.2f), ctx = %u, visits = %d, tokenizer = '%s', sha256 = '%s'\n",
+                    w_mib + k_mib + c_mib, w_mib, k_mib, c_mib,
+                    sh->n_ctx_train(), sh->n_visits(),
+                    sh->target_tokenizer().c_str(),
+                    sh->checkpoint_sha256().c_str());
+
+            if (!ctrl->sync_mode) {
+                ctrl->worker = std::thread([c = ctrl.get()]() { c->worker_loop(); });
+            }
+            return ctrl;
+        } catch (const std::exception & err) {
+            LLAMA_LOG_WARN("llama_shadow: live shadow disabled (%s); continuing with demand decode\n", err.what());
+            return nullptr;
+        }
+    }
+
+    ~shadow_controller() {
+        shutdown();
+        if (!stats_logged) {
+            log_stats();
+        }
+    }
+
+    void shutdown() {
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            stop_worker = true;
+            pending_jobs.clear();
+        }
+        cv.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+    }
+
+    void wait_worker_idle() {
+        if (sync_mode) {
+            return;
+        }
+        std::unique_lock<std::mutex> lock(mtx);
+        cv_idle.wait(lock, [&]() { return !worker_busy && pending_jobs.empty(); });
+    }
+
+    void reset_for_new_sequence(const char * reason) {
+        epoch++;
+        active_epoch.store(epoch, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            pending_jobs.clear();
+            epoch_resets++;
+        }
+        if (cache) {
+            cache->reset_live_hints(epoch);
+        }
+        wait_worker_idle();
+        if (shadow) {
+            shadow->clear_kv();
+        }
+        next_pos             = 0;
+        has_prefetched_token = false;
+        prefetched_token     = LLAMA_TOKEN_NULL;
+        prefetched_pos       = -1;
+        LLAMA_LOG_INFO("llama_shadow: reset to epoch %llu (%s)\n", (unsigned long long) epoch, reason);
+    }
+
+    void disable(const char * reason) {
+        if (!active) {
+            return;
+        }
+        active = false;
+        disable_reason = reason ? reason : "unknown";
+        epoch++;
+        active_epoch.store(epoch, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            pending_jobs.clear();
+        }
+        if (cache) {
+            cache->reset_live_hints(epoch);
+        }
+        has_prefetched_token = false;
+        LLAMA_LOG_WARN("llama_shadow: disabled live hints at pos=%d, epoch=%llu (%s); demand decode continues\n",
+                (int) next_pos, (unsigned long long) epoch, disable_reason.c_str());
+    }
+
+    void enqueue_or_run(job j) {
+        if (!active) {
+            return;
+        }
+        if (sync_mode) {
+            execute_job(j);
+            if (worker_failed.load(std::memory_order_acquire)) {
+                disable("shadow eval failed");
+            }
+            return;
+        }
+        bool too_far_behind = false;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            const size_t outstanding = pending_jobs.size() + (worker_busy ? 1 : 0);
+            if (max_behind > 0 && outstanding >= (size_t) max_behind) {
+                behind_drops++;
+                too_far_behind = true;
+            } else {
+                pending_jobs.push_back(std::move(j));
+            }
+        }
+        if (too_far_behind) {
+            disable("shadow persistently behind target");
+            return;
+        }
+        cv.notify_one();
+    }
+
+    void on_sampled_token(llama_token token, llama_pos pos, llama_seq_id seq_id) {
+        const int64_t t0 = ggml_time_us();
+        hook_calls++;
+        if (!active) {
+            hook_overhead_us += ggml_time_us() - t0;
+            return;
+        }
+        if (worker_failed.load(std::memory_order_acquire)) {
+            disable("shadow eval failed");
+            hook_overhead_us += ggml_time_us() - t0;
+            return;
+        }
+        if (seq_id != 0) {
+            disable("multi-sequence sampling unsupported");
+            hook_overhead_us += ggml_time_us() - t0;
+            return;
+        }
+        if (pos < 0 || (uint32_t) pos >= shadow->n_ctx_train()) {
+            disable("sampled position exceeds shadow context window");
+            hook_overhead_us += ggml_time_us() - t0;
+            return;
+        }
+        if (token < 0 || (uint32_t) token >= shadow->n_vocab()) {
+            disable("sampled token out of shadow vocabulary");
+            hook_overhead_us += ggml_time_us() - t0;
+            return;
+        }
+        if (has_prefetched_token || pos != next_pos) {
+            disable("sampled token position discontinuity");
+            hook_overhead_us += ggml_time_us() - t0;
+            return;
+        }
+
+        has_prefetched_token = true;
+        prefetched_token     = token;
+        prefetched_pos       = pos;
+        next_pos             = pos + 1;
+
+        job j;
+        j.epoch        = epoch;
+        j.tokens       = { token };
+        j.pos          = { pos };
+        j.submit_hints = true;
+        j.generation   = 1;
+        enqueue_or_run(std::move(j));
+
+        hook_overhead_us += ggml_time_us() - t0;
+    }
+
+    llama_moe_cache_ubatch_info on_ubatch(const llama_ubatch & ubatch) {
+        llama_moe_cache_ubatch_info info;
+        info.epoch    = epoch;
+        info.n_tokens = (int32_t) ubatch.n_tokens;
+        info.n_seqs   = (int32_t) ubatch.n_seqs;
+
+        const bool single_seq0 =
+            ubatch.token != nullptr &&
+            ubatch.n_tokens > 0 &&
+            ubatch.n_seqs == 1 &&
+            ubatch.n_seq_id != nullptr &&
+            ubatch.seq_id != nullptr &&
+            ubatch.pos != nullptr;
+
+        bool all_seq0_contig = single_seq0 && ubatch.pos[0] >= 0;
+        if (all_seq0_contig) {
+            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+                if (ubatch.n_seq_id[i] != 1 || ubatch.seq_id[i][0] != 0 ||
+                        ubatch.pos[i] != ubatch.pos[0] + (llama_pos) i) {
+                    all_seq0_contig = false;
+                    break;
+                }
+            }
+        }
+
+        if (all_seq0_contig && ubatch.n_tokens == 1) {
+            info.seq_id        = 0;
+            info.pos           = ubatch.pos[0];
+            info.single_decode = true;
+        }
+
+        if (active) {
+            if (worker_failed.load(std::memory_order_acquire)) {
+                disable("shadow eval failed");
+            } else if (!all_seq0_contig) {
+                disable("unsupported batch layout or multi-sequence decode");
+            } else {
+                const llama_pos pos0 = ubatch.pos[0];
+                const llama_pos pos_end = pos0 + (llama_pos) ubatch.n_tokens;
+                if (pos_end > (llama_pos) shadow->n_ctx_train()) {
+                    disable("decode position exceeds shadow context window");
+                } else if (ubatch.n_tokens == 1 && has_prefetched_token) {
+                    if (pos0 == prefetched_pos && ubatch.token[0] == prefetched_token) {
+                        // Already launched immediately after sampling
+                        has_prefetched_token = false;
+                    } else if (pos0 == 0) {
+                        // New sequence restarted at position 0 (e.g. after warmup clear)
+                        reset_for_new_sequence("restart at pos 0");
+                        job j;
+                        j.epoch        = epoch;
+                        j.tokens       = { ubatch.token[0] };
+                        j.pos          = { pos0 };
+                        j.submit_hints = true;
+                        j.generation   = 1;
+                        next_pos       = 1;
+                        enqueue_or_run(std::move(j));
+                    } else {
+                        disable("decoded token/pos disagreed with sampled forecast");
+                    }
+                } else if (has_prefetched_token) {
+                    if (pos0 == 0) {
+                        reset_for_new_sequence("restart at pos 0");
+                        job j;
+                        j.epoch = epoch;
+                        j.tokens.assign(ubatch.token, ubatch.token + ubatch.n_tokens);
+                        j.pos.assign(ubatch.pos, ubatch.pos + ubatch.n_tokens);
+                        j.submit_hints = (ubatch.n_tokens == 1);
+                        j.generation   = 1;
+                        next_pos       = pos_end;
+                        enqueue_or_run(std::move(j));
+                    } else {
+                        disable("unexpected multi-token batch after sampled forecast");
+                    }
+                } else if (pos0 == 0 && next_pos > 0) {
+                    reset_for_new_sequence("restart at pos 0");
+                    job j;
+                    j.epoch = epoch;
+                    j.tokens.assign(ubatch.token, ubatch.token + ubatch.n_tokens);
+                    j.pos.assign(ubatch.pos, ubatch.pos + ubatch.n_tokens);
+                    j.submit_hints = (ubatch.n_tokens == 1);
+                    j.generation   = 1;
+                    next_pos       = pos_end;
+                    enqueue_or_run(std::move(j));
+                } else if (pos0 != next_pos) {
+                    disable("decode position discontinuity");
+                } else {
+                    job j;
+                    j.epoch = epoch;
+                    j.tokens.assign(ubatch.token, ubatch.token + ubatch.n_tokens);
+                    j.pos.assign(ubatch.pos, ubatch.pos + ubatch.n_tokens);
+                    j.submit_hints = (ubatch.n_tokens == 1);
+                    j.generation   = 1;
+                    next_pos       = pos_end;
+                    enqueue_or_run(std::move(j));
+                }
+            }
+        }
+
+        info.epoch = epoch;
+        return info;
+    }
+
+    void execute_job(const job & j) {
+        if (j.epoch != active_epoch.load(std::memory_order_acquire)) {
+            return;
+        }
+        const int64_t t0 = ggml_time_us();
+        const bool ok = shadow->eval(j.tokens.data(), j.pos.data(), (int32_t) j.tokens.size(), scratch_out);
+        const int64_t dt = ggml_time_us() - t0;
+        if (!ok) {
+            worker_failed.store(true, std::memory_order_release);
+            return;
+        }
+
+        size_t n_sub = 0;
+        size_t n_acc = 0;
+        if (j.submit_hints && cache && j.epoch == active_epoch.load(std::memory_order_acquire)) {
+            const int32_t n_tok  = scratch_out.n_tokens;
+            const int32_t n_vis  = scratch_out.n_visits;
+            const int32_t n_used = scratch_out.n_expert_used;
+            const auto & sched   = shadow->schedule_target_slot();
+            const int64_t sub_us = ggml_time_us();
+
+            std::vector<llama_moe_hint> batch;
+            batch.reserve((size_t) n_tok * n_vis);
+            for (int32_t t = 0; t < n_tok; ++t) {
+                for (int32_t v = 0; v < n_vis; ++v) {
+                    const size_t base = ((size_t) t * n_vis + v) * n_used;
+                    llama_moe_hint h;
+                    h.epoch       = j.epoch;
+                    h.pos         = j.pos[t];
+                    h.visit       = v;
+                    h.target_slot = (int32_t) sched[v];
+                    h.generation  = j.generation;
+                    h.submit_us   = sub_us;
+                    h.ids.assign(scratch_out.ids.data() + base, scratch_out.ids.data() + base + n_used);
+                    h.scores.assign(scratch_out.scores.data() + base, scratch_out.scores.data() + base + n_used);
+                    batch.push_back(std::move(h));
+                }
+            }
+            n_sub = batch.size();
+            n_acc = cache->submit_hints(std::move(batch));
+        }
+
+        std::lock_guard<std::mutex> lock(mtx);
+        if (!j.submit_hints && j.tokens.size() > 1) {
+            prefill_tokens += j.tokens.size();
+            prefill_us     += dt;
+        } else {
+            eval_tokens    += j.tokens.size();
+            eval_us        += dt;
+        }
+        hints_submitted += n_sub;
+        hints_accepted  += n_acc;
+    }
+
+    void worker_loop() {
+        while (true) {
+            job j;
+            {
+                std::unique_lock<std::mutex> lock(mtx);
+                cv.wait(lock, [&]() { return stop_worker || !pending_jobs.empty(); });
+                if (stop_worker && pending_jobs.empty()) {
+                    return;
+                }
+                j = std::move(pending_jobs.front());
+                pending_jobs.pop_front();
+                worker_busy = true;
+            }
+
+            execute_job(j);
+
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                worker_busy = false;
+                if (pending_jobs.empty()) {
+                    cv_idle.notify_all();
+                }
+            }
+        }
+    }
+
+    void log_stats() const {
+        stats_logged = true;
+        size_t pf_tok = 0, ev_tok = 0, h_sub = 0, h_acc = 0, b_drop = 0, resets = 0;
+        int64_t pf_us = 0, ev_us = 0;
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            pf_tok = prefill_tokens;
+            pf_us  = prefill_us;
+            ev_tok = eval_tokens;
+            ev_us  = eval_us;
+            h_sub  = hints_submitted;
+            h_acc  = hints_accepted;
+            b_drop = behind_drops;
+            resets = epoch_resets;
+        }
+        const double w_mib = shadow ? shadow->vram_weights_bytes() / (1024.0 * 1024.0) : 0.0;
+        const double k_mib = shadow ? shadow->vram_kv_bytes()      / (1024.0 * 1024.0) : 0.0;
+        const double c_mib = shadow ? shadow->vram_compute_bytes() / (1024.0 * 1024.0) : 0.0;
+        const double ev_ms_per_tok = ev_tok > 0 ? (ev_us / 1000.0) / ev_tok : 0.0;
+        const double hook_ms_per_call = hook_calls > 0 ? (hook_overhead_us / 1000.0) / hook_calls : 0.0;
+        LLAMA_LOG_INFO("llama_shadow: summary: mode=%s, discard=%d, active=%d%s%s, vram=%.2f MiB (w=%.2f kv=%.2f cmp=%.2f)\n",
+                sync_mode ? "blocking" : "async",
+                discard_hints ? 1 : 0,
+                active ? 1 : 0,
+                disable_reason.empty() ? "" : " disable_reason=",
+                disable_reason.c_str(),
+                w_mib + k_mib + c_mib, w_mib, k_mib, c_mib);
+        LLAMA_LOG_INFO("llama_shadow: timing: prefill = %.2f ms / %zu tokens, decode_eval = %.2f ms / %zu tokens (%.3f ms/tok), sampling_hook_exposed = %.3f ms / %zu calls (%.4f ms/call), hints_submitted = %zu, accepted = %zu, behind_drops = %zu, resets = %zu\n",
+                pf_us / 1000.0, pf_tok,
+                ev_us / 1000.0, ev_tok, ev_ms_per_tok,
+                hook_overhead_us / 1000.0, hook_calls, hook_ms_per_call,
+                h_sub, h_acc, b_drop, resets);
+    }
+};
 
 //
 // llama_context
@@ -612,6 +1206,10 @@ llama_context::llama_context(
 
         sched_reserve();
 
+        if (moe_cache) {
+            shadow_ctrl = shadow_controller::try_create(model, cparams, moe_cache.get());
+        }
+
         if (!cparams.flash_attn) {
             if (ggml_is_quantized(params.type_v)) {
                 throw std::runtime_error("quantized V cache was requested, but this requires Flash Attention");
@@ -631,6 +1229,9 @@ llama_context::llama_context(
 }
 
 llama_context::~llama_context() {
+    // stop and join any live shadow worker before synchronizing or freeing moe_cache
+    shadow_ctrl.reset();
+
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
@@ -2360,11 +2961,32 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             n_outputs = n_outputs_new;
         }
 
+        if (shadow_ctrl) {
+            const auto info = shadow_ctrl->on_ubatch(ubatch);
+            if (moe_cache) {
+                moe_cache->set_ubatch_info(info);
+            }
+        } else if (moe_cache) {
+            llama_moe_cache_ubatch_info info;
+            info.n_tokens = (int32_t) ubatch.n_tokens;
+            info.n_seqs   = (int32_t) ubatch.n_seqs;
+            if (ubatch.n_tokens == 1 && ubatch.n_seqs == 1 && ubatch.n_seq_id && ubatch.seq_id && ubatch.pos &&
+                    ubatch.n_seq_id[0] == 1 && ubatch.seq_id[0][0] == 0 && ubatch.pos[0] >= 0) {
+                info.seq_id        = 0;
+                info.pos           = ubatch.pos[0];
+                info.single_decode = true;
+            }
+            moe_cache->set_ubatch_info(info);
+        }
+
         ggml_status status;
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
         if (!res) {
+            if (shadow_ctrl) {
+                shadow_ctrl->disable("target decode failed or aborted");
+            }
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
             llama_pos pos_min[LLAMA_MAX_SEQ];
             for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
@@ -3805,6 +4427,9 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
 }
 
 size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
+    if (shadow_ctrl) {
+        shadow_ctrl->disable("state_set_data restored context state");
+    }
     llama_io_read_host io(src, size);
     try {
         return state_read_data(io);
@@ -3850,6 +4475,9 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
 }
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
+    if (shadow_ctrl) {
+        shadow_ctrl->disable("state_seq_set_data restored sequence state");
+    }
     std::unique_ptr<llama_io_read_i> io;
     if (flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE) {
         // create a temporary io to read the magic and the src seq_id
@@ -3890,6 +4518,9 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
 }
 
 bool llama_context::state_load_file(const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    if (shadow_ctrl) {
+        shadow_ctrl->disable("state_load_file restored session state");
+    }
     llama_file file(filepath, "rb");
 
     // sanity checks
@@ -3950,6 +4581,9 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
 }
 
 size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
+    if (shadow_ctrl) {
+        shadow_ctrl->disable("state_seq_load_file restored sequence state");
+    }
     llama_file file(filepath, "rb");
 
     // version checks
@@ -5103,10 +5737,42 @@ void llama_perf_context_print(const llama_context * ctx) {
     LLAMA_LOG_INFO("%s:       total time = %10.2f ms / %5d tokens\n", __func__, (t_end_ms - data.t_start_ms), (data.n_p_eval + data.n_eval));
     LLAMA_LOG_INFO("%s:    graphs reused = %10d\n", __func__, data.n_reused);
     LLAMA_LOG_INFO("%s:   graph reallocs = %10d    / %5d        (same size) / (changed size)\n", __func__, data.n_reallocs_same, data.n_reallocs_diff);
+    llama_moe_cache_print_stats(ctx);
 }
 
 void llama_perf_context_reset(llama_context * ctx) {
     ctx->perf_reset();
+}
+
+void llama_context::shadow_notify_sampled(llama_token token, llama_pos pos, llama_seq_id seq_id) {
+    if (shadow_ctrl) {
+        shadow_ctrl->on_sampled_token(token, pos, seq_id);
+    }
+}
+
+void llama_context::log_moe_cache_stats() const {
+    if (shadow_ctrl) {
+        shadow_ctrl->log_stats();
+    }
+    if (moe_cache) {
+        moe_cache->log_stats();
+    }
+}
+
+void llama_shadow_notify_sampled(
+        struct llama_context * ctx,
+                 llama_token   token,
+                   llama_pos   pos,
+                llama_seq_id   seq_id) {
+    if (ctx) {
+        ctx->shadow_notify_sampled(token, pos, seq_id);
+    }
+}
+
+void llama_moe_cache_print_stats(const struct llama_context * ctx) {
+    if (ctx) {
+        ctx->log_moe_cache_stats();
+    }
 }
 
 //

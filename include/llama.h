@@ -1730,6 +1730,16 @@ extern "C" {
     LLAMA_API void                           llama_perf_context_print(const struct llama_context * ctx);
     LLAMA_API void                           llama_perf_context_reset(      struct llama_context * ctx);
 
+    // Live shadow routing predictor hooks (no-op unless LLAMA_SHADOW_GGUF is active)
+    LLAMA_API void                           llama_shadow_notify_sampled(
+            struct llama_context * ctx,
+                     llama_token   token,
+                       llama_pos   pos,
+                    llama_seq_id   seq_id);
+
+    // Log MoE cache, prefetch, and live shadow statistics before context teardown
+    LLAMA_API void                           llama_moe_cache_print_stats(const struct llama_context * ctx);
+
     // NOTE: the following work only with samplers constructed via llama_sampler_chain_init
     LLAMA_API struct llama_perf_sampler_data llama_perf_sampler      (const struct llama_sampler * chain);
     LLAMA_API void                           llama_perf_sampler_print(const struct llama_sampler * chain);

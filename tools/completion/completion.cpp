@@ -682,6 +682,11 @@ int llama_completion(int argc, char ** argv) {
 
             common_sampler_accept(smpl, id, /* accept_grammar= */ true);
 
+            // Launch live shadow forecast for the next decode immediately after sampling (no-op unless LLAMA_SHADOW_GGUF is set)
+            if ((n_remain - 1) != 0 && !llama_vocab_is_eog(vocab, id)) {
+                llama_shadow_notify_sampled(ctx, id, (llama_pos) n_past, 0);
+            }
+
             // LOG_DBG("last: %s\n", string_from(ctx, smpl->prev.to_vector()).c_str());
 
             embd.push_back(id);
