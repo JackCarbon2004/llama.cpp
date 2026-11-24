@@ -1,12 +1,16 @@
 #include "llama-moe-cache.h"
 #include "llama-shadow.h"
 #include "ggml.h"
+#include "gguf.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <memory>
 #include <limits>
 #include <string>
 #include <thread>
@@ -440,6 +444,309 @@ bool test_shadow_end_to_end_live_pipeline(const std::string & model_path, bool u
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Calibration map (LLAMA_SHADOW_CALIB) tests
+// ---------------------------------------------------------------------------------------------------------------
+
+struct calib_spec {
+    std::string                      score       = "softmax";
+    std::string                      input_dtype = "f32";
+    uint32_t                         version     = 1;
+    std::vector<std::vector<double>> edges;
+    std::vector<std::vector<float>>  rates;
+    std::vector<int32_t>             probe_visit;
+    std::vector<float>               probe_score;
+    std::vector<float>               probe_expected;
+};
+
+// Independent reference: linear scan for the last edge <= s (NumPy searchsorted side="right" minus one), clipped.
+float ref_lookup(const calib_spec & c, int32_t v, float score) {
+    const float s = c.input_dtype == "f16" ? ggml_fp16_to_fp32(ggml_fp32_to_fp16(score)) : score;
+    const auto & e = c.edges[v];
+    int64_t b = -1;
+    if (std::isnan(s)) {
+        b = (int64_t) e.size() - 1;
+    } else {
+        for (size_t i = 0; i < e.size(); ++i) {
+            if (e[i] <= (double) s) {
+                b = (int64_t) i;
+            }
+        }
+    }
+    b = std::max<int64_t>(0, std::min<int64_t>(b, (int64_t) c.rates[v].size() - 1));
+    return c.rates[v][b];
+}
+
+void add_probes(calib_spec & c) {
+    c.probe_visit.clear();
+    c.probe_score.clear();
+    for (int32_t v = 0; v < (int32_t) c.edges.size(); ++v) {
+        const auto & e = c.edges[v];
+        for (size_t i = 0; i < e.size(); ++i) {
+            const float x = (float) e[i];
+            for (float s : { x, std::nextafter(x, -INFINITY), std::nextafter(x, INFINITY) }) {
+                c.probe_visit.push_back(v);
+                c.probe_score.push_back(s);
+            }
+            if (i + 1 < e.size()) {
+                c.probe_visit.push_back(v);
+                c.probe_score.push_back((float) ((e[i] + e[i + 1]) / 2));
+            }
+        }
+        for (float s : { (float) e.front() - 1.0f, (float) e.back() + 1.0f, -INFINITY, INFINITY }) {
+            c.probe_visit.push_back(v);
+            c.probe_score.push_back(s);
+        }
+    }
+    c.probe_expected.clear();
+    for (size_t i = 0; i < c.probe_visit.size(); ++i) {
+        c.probe_expected.push_back(ref_lookup(c, c.probe_visit[i], c.probe_score[i]));
+    }
+}
+
+std::string write_calib(const calib_spec & c, const char * name) {
+    const std::string path = (std::filesystem::temp_directory_path() / name).string();
+    gguf_context * ctx = gguf_init_empty();
+    gguf_set_val_str(ctx, "general.architecture", "shadow_calib");
+    gguf_set_val_u32(ctx, "shadow_calib.version", c.version);
+    gguf_set_val_str(ctx, "shadow_calib.score", c.score.c_str());
+    gguf_set_val_str(ctx, "shadow_calib.input_dtype", c.input_dtype.c_str());
+    gguf_set_val_u32(ctx, "shadow_calib.n_visits", (uint32_t) c.edges.size());
+    gguf_set_val_str(ctx, "shadow_calib.source", "synthetic");
+    std::vector<int32_t> ne;
+    std::vector<double>  ev;
+    std::vector<float>   rv;
+    for (size_t v = 0; v < c.edges.size(); ++v) {
+        ne.push_back((int32_t) c.edges[v].size());
+        ev.insert(ev.end(), c.edges[v].begin(), c.edges[v].end());
+        rv.insert(rv.end(), c.rates[v].begin(), c.rates[v].end());
+    }
+    gguf_set_arr_data(ctx, "shadow_calib.n_edges", GGUF_TYPE_INT32, ne.data(), ne.size());
+    gguf_set_arr_data(ctx, "shadow_calib.edges", GGUF_TYPE_FLOAT64, ev.data(), ev.size());
+    gguf_set_arr_data(ctx, "shadow_calib.rates", GGUF_TYPE_FLOAT32, rv.data(), rv.size());
+    gguf_set_arr_data(ctx, "shadow_calib.probe.visit", GGUF_TYPE_INT32, c.probe_visit.data(), c.probe_visit.size());
+    gguf_set_arr_data(ctx, "shadow_calib.probe.score", GGUF_TYPE_FLOAT32, c.probe_score.data(), c.probe_score.size());
+    gguf_set_arr_data(ctx, "shadow_calib.probe.expected", GGUF_TYPE_FLOAT32, c.probe_expected.data(), c.probe_expected.size());
+    const bool ok = gguf_write_to_file(ctx, path.c_str(), /*only_meta =*/ true);
+    gguf_free(ctx);
+    return ok ? path : std::string();
+}
+
+bool load_throws(const std::string & path) {
+    try {
+        llama_shadow_calib::load(path);
+    } catch (const std::exception &) {
+        return true;
+    }
+    return false;
+}
+
+calib_spec synthetic_spec(int32_t n_visits) {
+    calib_spec c;
+    for (int32_t v = 0; v < n_visits; ++v) {
+        // visit-dependent edges and rates so a visit mix-up is caught
+        c.edges.push_back({ 0.0, 0.01 * (v + 1), 0.05 + 0.01 * v, 0.2, 1.0 });
+        c.rates.push_back({ 0.05f, 0.25f + 0.01f * v, 0.5f, 0.9f });
+    }
+    add_probes(c);
+    return c;
+}
+
+bool test_calib_synthetic() {
+    // 1. Lookup semantics against the independent reference, F32 and F16 input rounding
+    for (const char * dtype : { "f32", "f16" }) {
+        calib_spec c = synthetic_spec(3);
+        c.input_dtype = dtype;
+        add_probes(c);
+        const std::string path = write_calib(c, "shadow_calib_synth.gguf");
+        CHECK(!path.empty());
+        auto m = llama_shadow_calib::load(path);
+        CHECK(m != nullptr && m->n_visits() == 3);
+        CHECK(m->count_probe_mismatches() == 0);
+        CHECK(m->round_f16 == (std::strcmp(dtype, "f16") == 0));
+        // right-closed bins: a score equal to an edge falls in the bin that starts there
+        CHECK(m->apply(0, 0.2f) == (c.input_dtype == "f16" ? ref_lookup(c, 0, 0.2f) : 0.9f));
+        CHECK(m->apply(1, 0.0f) == 0.05f);
+        CHECK(m->apply(2, -5.0f) == 0.05f);   // below the first edge -> first bin
+        CHECK(m->apply(2, 7.0f) == 0.9f);     // above the last edge  -> last bin
+        CHECK(m->apply(2, NAN) == 0.9f);      // NaN sorts last, as in NumPy
+        CHECK(m->apply(1, 0.03f) == c.rates[1][1]);   // visit-specific rate
+        CHECK(m->apply(2, 0.04f) == c.rates[2][1]);
+        CHECK(m->apply(2, 0.03f) == 0.05f);           // 0.03f < 0.03 (double edge): first bin
+    }
+    // 2. Malformed maps are refused
+    {
+        calib_spec c = synthetic_spec(2);
+        c.probe_expected[3] += 0.125f;                 // a probe that disagrees
+        CHECK(load_throws(write_calib(c, "shadow_calib_bad_probe.gguf")));
+    }
+    {
+        calib_spec c = synthetic_spec(2);
+        c.rates[1] = { 0.5f, 0.4f, 0.6f, 0.7f };       // not monotone
+        add_probes(c);
+        CHECK(load_throws(write_calib(c, "shadow_calib_bad_rates.gguf")));
+    }
+    {
+        calib_spec c = synthetic_spec(2);
+        c.edges[0] = { 0.0, 0.2, 0.2, 0.3, 1.0 };      // repeated edge
+        add_probes(c);
+        CHECK(load_throws(write_calib(c, "shadow_calib_bad_edges.gguf")));
+    }
+    {
+        calib_spec c = synthetic_spec(2);
+        c.score = "probability";
+        CHECK(load_throws(write_calib(c, "shadow_calib_bad_score.gguf")));
+    }
+    {
+        calib_spec c = synthetic_spec(2);
+        c.version = 2;
+        CHECK(load_throws(write_calib(c, "shadow_calib_bad_version.gguf")));
+    }
+    CHECK(load_throws((std::filesystem::temp_directory_path() / "shadow_calib_missing.gguf").string()));
+
+    // 3. hint_scores reads the score the map was fitted on, and refuses a logit map without topk_logits
+    {
+        calib_spec c = synthetic_spec(2);
+        auto m = llama_shadow_calib::load(write_calib(c, "shadow_calib_hint.gguf"));
+        llama_shadow_output out;
+        out.n_tokens = 1; out.n_visits = 2; out.n_expert = 8; out.n_expert_used = 3;
+        out.ids         = { 1, 2, 3, 4, 5, 6 };
+        out.scores      = { 0.6f, 0.1f, 0.001f, 0.3f, 0.04f, 0.02f };
+        out.topk_logits = { 0.9f, 0.15f, 0.0f, 0.5f, 0.1f, -1.0f };
+        std::vector<float> p;
+        CHECK(m->hint_scores(out, 0, 1, p));
+        CHECK(p == (std::vector<float>{ 0.9f, c.rates[1][1], 0.05f }));
+        m->kind = llama_shadow_calib::score_kind::logit;
+        CHECK(m->hint_scores(out, 0, 1, p));
+        CHECK(p == (std::vector<float>{ 0.9f, 0.5f, 0.05f }));
+        out.topk_logits.clear();
+        CHECK(!m->hint_scores(out, 0, 1, p));
+        CHECK(!m->hint_scores(out, 0, 2, p));   // visit out of range
+    }
+    // 4. Gate on calibrated scores issues the prefix whose P(selected) >= gate
+    {
+        llama_moe_hint_queue q(make_cfg(/*lead=*/2, /*cap=*/32, /*gate=*/0.5f, /*discard=*/false));
+        calib_spec c = synthetic_spec(8);
+        auto m = llama_shadow_calib::load(write_calib(c, "shadow_calib_gate.gguf"));
+        const std::vector<float> raw = { 0.6f, 0.1f, 0.07f, 0.001f };  // raw softmax: 0.1 would pass a raw 0.05 gate
+        std::vector<float> cal;
+        for (float s : raw) {
+            cal.push_back(m->apply(1, s));
+        }
+        CHECK(cal == (std::vector<float>{ 0.9f, 0.5f, 0.5f, 0.05f }));
+        CHECK(q.submit(make_hint(1, 1, 1, 1, { 4, 5, 6, 7 }, cal)));
+        std::vector<llama_moe_hint_queue::issued_hint> issued;
+        q.drain(1, 1, 0, (int32_t) kSched8[0], 1000);
+        q.collect_to_issue(1, 0, 1000, issued);
+        CHECK(issued.size() == 1);
+        CHECK(issued[0].ids == (std::vector<int32_t>{ 4, 5, 6 }));
+    }
+    return true;
+}
+
+// A sidecar written by llamacpp/convert_calib.py: loading it re-checks every NumPy probe bit for bit.
+bool test_calib_sidecar(const std::string & path) {
+    std::unique_ptr<llama_shadow_calib> m;
+    try {
+        m = llama_shadow_calib::load(path);
+    } catch (const std::exception & err) {
+        std::fprintf(stderr, "  calib load failed: %s\n", err.what());
+        CHECK(false);
+    }
+    CHECK(m->count_probe_mismatches() == 0);
+    for (int32_t v = 0; v < m->n_visits(); ++v) {
+        CHECK(m->rates[v].size() + 1 == m->edges[v].size());
+    }
+    std::printf("  calib %s: score=%s input=%s visits=%d probes=%zu (all match NumPy), source=%s\n",
+            path.c_str(), m->score_name(), m->round_f16 ? "f16" : "f32", m->n_visits(), m->probe_visit.size(),
+            m->source.c_str());
+    return true;
+}
+
+// Live path with a real shadow: top-k logits match the full logits on both readback paths (pinned single-token
+// staging and multi-token), calibrated hint scores are nonincreasing in rank, and the calibrated gate keeps a prefix.
+bool test_calib_shadow(const std::string & model_path, const std::string & calib_path, bool use_gpu) {
+    auto m = llama_shadow_calib::load(calib_path);
+
+    llama_shadow_params sp;
+    sp.n_gpu_layers = use_gpu ? 999 : 0;
+    sp.n_threads    = 2;
+    sp.type_k       = GGML_TYPE_COUNT;
+    sp.type_v       = GGML_TYPE_COUNT;
+
+    llama_shadow_params sp_lgt = sp;
+    sp_lgt.topk_logits = true;
+    llama_shadow_params sp_full = sp;
+    sp_full.keep_full_outputs = true;
+
+    auto a = llama_shadow::create(model_path, sp_lgt);
+    auto b = llama_shadow::create(model_path, sp_full);
+    CHECK(a && b);
+    if (m->n_visits() != a->n_visits()) {
+        std::printf("  calib %s has %d visits, model %d: skipped\n", calib_path.c_str(), m->n_visits(), a->n_visits());
+        return true;
+    }
+    const int32_t n_vis  = a->n_visits();
+    const int32_t n_used = a->n_expert_used();
+    const int32_t n_exp  = a->n_expert();
+
+    const std::vector<llama_token> toks = { 1, 3, 5, 7, 11, 13 };
+    std::vector<llama_pos> pos(toks.size());
+    for (size_t i = 0; i < pos.size(); ++i) {
+        pos[i] = (llama_pos) i;
+    }
+
+    size_t n_checked = 0, n_pass_half = 0, n_hint = 0;
+    float max_err = 0.0f;
+    auto compare = [&](const llama_shadow_output & oa, const llama_shadow_output & ob) {
+        if (oa.ids != ob.ids || (int32_t) oa.topk_logits.size() != oa.n_tokens * n_vis * n_used) {
+            return false;
+        }
+        std::vector<float> p;
+        for (int32_t t = 0; t < oa.n_tokens; ++t) {
+            for (int32_t v = 0; v < n_vis; ++v) {
+                const size_t base = ((size_t) t * n_vis + v) * n_used;
+                for (int32_t j = 0; j < n_used; ++j) {
+                    const float full = ob.logits[((size_t) t * n_vis + v) * n_exp + oa.ids[base + j]];
+                    max_err = std::max(max_err, std::fabs(full - oa.topk_logits[base + j]));
+                }
+                if (!m->hint_scores(oa, t, v, p)) {
+                    return false;
+                }
+                for (int32_t j = 0; j < n_used; ++j) {
+                    if (j > 0 && p[j] > p[j - 1]) {
+                        return false;
+                    }
+                    const float src = m->kind == llama_shadow_calib::score_kind::logit ? oa.topk_logits[base + j] : oa.scores[base + j];
+                    if (p[j] != m->apply(v, src)) {
+                        return false;
+                    }
+                    n_pass_half += p[j] >= 0.5f;
+                    n_hint++;
+                }
+                n_checked++;
+            }
+        }
+        return true;
+    };
+
+    llama_shadow_output oa, ob;
+    // multi-token prefill (pageable readback), then single tokens (pinned staging on GPU)
+    CHECK(a->eval(toks.data(), pos.data(), 4, oa));
+    CHECK(b->eval(toks.data(), pos.data(), 4, ob));
+    CHECK(compare(oa, ob));
+    for (size_t i = 4; i < toks.size(); ++i) {
+        CHECK(a->eval(&toks[i], &pos[i], 1, oa));
+        CHECK(b->eval(&toks[i], &pos[i], 1, ob));
+        CHECK(compare(oa, ob));
+    }
+    CHECK(max_err <= 1e-4f);
+    std::printf("  calib live (%s, %s, %s map): %zu token-visits, top-k logit max err %.3g, %.1f%% of top-%d hints at P >= 0.5\n",
+            model_path.c_str(), use_gpu ? "CUDA" : "CPU", m->score_name(), n_checked, max_err,
+            100.0 * n_pass_half / std::max<size_t>(1, n_hint), n_used);
+    return true;
+}
+
 void run_test(const char * name, bool ok) {
     if (ok) {
         std::printf("[PASS] %s\n", name);
@@ -453,10 +760,13 @@ void run_test(const char * name, bool ok) {
 
 int main(int argc, char ** argv) {
     std::string model_path;
+    std::vector<std::string> calib_paths;
     bool cpu_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
             model_path = argv[++i];
+        } else if (std::strcmp(argv[i], "--calib") == 0 && i + 1 < argc) {
+            calib_paths.push_back(argv[++i]);
         } else if (std::strcmp(argv[i], "--cpu") == 0) {
             cpu_only = true;
         }
@@ -472,9 +782,16 @@ int main(int argc, char ** argv) {
     run_test("epoch_reset_and_overflow",       test_epoch_reset_and_overflow());
     run_test("replay_parity_matched_avail",    test_replay_parity_matched_availability());
     run_test("concurrent_producer_consumer",   test_concurrent_producer_consumer());
+    run_test("calib_synthetic_map",            test_calib_synthetic());
+    for (const auto & cp : calib_paths) {
+        run_test("calib_sidecar_probes",       test_calib_sidecar(cp));
+    }
 
     if (!model_path.empty()) {
         run_test("shadow_e2e_live_pipeline", test_shadow_end_to_end_live_pipeline(model_path, !cpu_only));
+        for (const auto & cp : calib_paths) {
+            run_test("calib_shadow_topk_logits", test_calib_shadow(model_path, cp, !cpu_only));
+        }
     }
 
     llama_backend_free();

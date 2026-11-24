@@ -48,6 +48,9 @@ struct llama_context::shadow_controller {
     std::unique_ptr<llama_shadow> shadow;
     std::string                   gguf_path;
 
+    // Optional per-visit calibration map (LLAMA_SHADOW_CALIB): hint scores become P(expert selected) before the gate
+    std::unique_ptr<llama_shadow_calib> calib;
+
     bool   sync_mode     = false;
     bool   discard_hints = false;
     int    max_behind    = 8;
@@ -160,8 +163,19 @@ struct llama_context::shadow_controller {
             sp.type_v            = kv_type;
             sp.keep_full_outputs = false;
 
+            // A calibrated run must never fall back to raw gating silently: a bad map disables the live shadow.
+            if (const char * calib_env = getenv("LLAMA_SHADOW_CALIB"); calib_env && *calib_env) {
+                ctrl->calib    = llama_shadow_calib::load(calib_env);
+                sp.topk_logits = ctrl->calib->kind == llama_shadow_calib::score_kind::logit;
+            }
+
             ctrl->shadow = llama_shadow::create(ctrl->gguf_path, sp);
             auto * sh = ctrl->shadow.get();
+
+            if (ctrl->calib && ctrl->calib->n_visits() != sh->n_visits()) {
+                throw std::runtime_error(format("calibration map has %d visits, shadow %d",
+                        ctrl->calib->n_visits(), sh->n_visits()));
+            }
 
             // Validate target/shadow contract before activating live hints
             const auto & thp = target_model.hparams;
@@ -244,6 +258,13 @@ struct llama_context::shadow_controller {
                     sh->n_ctx_train(), sh->n_visits(),
                     sh->target_tokenizer().c_str(),
                     sh->checkpoint_sha256().c_str());
+            if (ctrl->calib) {
+                LLAMA_LOG_INFO("llama_shadow: calibration = '%s' (score = %s, input = %s, visits = %d, probes ok = %zu, source = %s); gate thresholds P(selected)\n",
+                        ctrl->calib->path.c_str(), ctrl->calib->score_name(), ctrl->calib->round_f16 ? "f16" : "f32",
+                        ctrl->calib->n_visits(), ctrl->calib->probe_visit.size(), ctrl->calib->source.c_str());
+            } else {
+                LLAMA_LOG_INFO("llama_shadow: calibration = none; gate thresholds the raw top-k softmax\n");
+            }
 
             if (!ctrl->sync_mode) {
                 ctrl->worker = std::thread([c = ctrl.get()]() { c->worker_loop(); });
@@ -538,7 +559,15 @@ struct llama_context::shadow_controller {
                     h.generation  = j.generation;
                     h.submit_us   = sub_us;
                     h.ids.assign(scratch_out.ids.data() + base, scratch_out.ids.data() + base + n_used);
-                    h.scores.assign(scratch_out.scores.data() + base, scratch_out.scores.data() + base + n_used);
+                    if (calib) {
+                        // per-visit monotone map, so the descending priority order of the IDs is kept
+                        if (!calib->hint_scores(scratch_out, t, v, h.scores)) {
+                            worker_failed.store(true, std::memory_order_release);
+                            return;
+                        }
+                    } else {
+                        h.scores.assign(scratch_out.scores.data() + base, scratch_out.scores.data() + base + n_used);
+                    }
                     batch.push_back(std::move(h));
                 }
             }

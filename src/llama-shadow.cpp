@@ -11,8 +11,10 @@
 #include "models/models.h"
 
 #include "ggml-cpp.h"
+#include "gguf.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 
@@ -54,6 +56,7 @@ struct llama_shadow::impl {
     void *                  staging_ptr          = nullptr;
     size_t                  staging_bytes        = 0;
     bool                    staging_pinned       = false;
+    std::vector<float>      logit_scratch;       // multi-token topk_logits readback
 
     impl(const std::string & gguf_path, const llama_shadow_params & p) : params(p) {
         llama_model_params mparams = llama_model_default_params();
@@ -168,7 +171,9 @@ struct llama_shadow::impl {
             const size_t n_used = (size_t) hparams.n_expert_used();
             const size_t ids_b  = GGML_PAD(n_vis * n_used * sizeof(int32_t), 64);
             const size_t scr_b  = GGML_PAD(n_vis * n_used * sizeof(float),   64);
-            staging_bytes = ids_b + scr_b;
+            // with topk_logits, room for the full [E, V] router logits of one token after the IDs and scores
+            const size_t lgt_b  = params.topk_logits ? GGML_PAD(n_vis * hparams.n_expert * sizeof(float), 64) : 0;
+            staging_bytes = ids_b + scr_b + lgt_b;
             if (!model_raw->devices.empty() && params.n_gpu_layers > 0) {
                 if (auto * host_buft = ggml_backend_dev_host_buffer_type(model_raw->devices[0].dev)) {
                     staging_buf.reset(ggml_backend_buft_alloc_buffer(host_buft, staging_bytes));
@@ -339,6 +344,11 @@ struct llama_shadow::impl {
         out.n_expert_used = n_used;
         out.ids.resize((size_t) n_tokens * n_vis * n_used);
         out.scores.resize((size_t) n_tokens * n_vis * n_used);
+        if (params.topk_logits) {
+            out.topk_logits.resize((size_t) n_tokens * n_vis * n_used);
+        } else {
+            out.topk_logits.clear();
+        }
         if (params.keep_full_outputs) {
             out.logits.resize((size_t) n_tokens * n_vis * n_exp);
             out.probs.resize((size_t) n_tokens * n_vis * n_exp);
@@ -402,6 +412,30 @@ struct llama_shadow::impl {
                 ggml_backend_tensor_get(gf_res->get_route_logits(), out.logits.data() + (size_t) tok_off * n_vis * n_exp, 0, n_e * sizeof(float));
                 ggml_backend_tensor_get(gf_res->get_route_probs(),  out.probs.data()  + (size_t) tok_off * n_vis * n_exp, 0, n_e * sizeof(float));
             }
+            if (params.topk_logits) {
+                // gather the router logits of the top-k IDs; route_logits is [E, V, T], so row (t, v) is contiguous
+                const float * lgt = nullptr;
+                if (params.keep_full_outputs) {
+                    lgt = out.logits.data() + (size_t) tok_off * n_vis * n_exp;
+                } else if (nt == 1 && staging_ptr != nullptr) {
+                    const size_t off = GGML_PAD(n_k * sizeof(int32_t), 64) + GGML_PAD(n_k * sizeof(float), 64);
+                    float * lgt_stage = (float *) ((uint8_t *) staging_ptr + off);
+                    ggml_backend_tensor_get(gf_res->get_route_logits(), lgt_stage, 0, n_e * sizeof(float));
+                    lgt = lgt_stage;
+                } else {
+                    logit_scratch.resize(n_e);
+                    ggml_backend_tensor_get(gf_res->get_route_logits(), logit_scratch.data(), 0, n_e * sizeof(float));
+                    lgt = logit_scratch.data();
+                }
+                const int32_t * ids = out.ids.data()         + (size_t) tok_off * n_vis * n_used;
+                float         * dst = out.topk_logits.data() + (size_t) tok_off * n_vis * n_used;
+                for (size_t r = 0; r < (size_t) nt * n_vis; ++r) {
+                    for (int32_t j = 0; j < n_used; ++j) {
+                        const int32_t e = ids[r * n_used + j];
+                        dst[r * n_used + j] = (e >= 0 && e < n_exp) ? lgt[r * n_exp + e] : -INFINITY;
+                    }
+                }
+            }
             tok_off += nt;
         } while (mctx->next());
 
@@ -449,3 +483,162 @@ ggml_type llama_shadow::weight_type()     const { return pimpl->model_raw->tok_e
 ggml_type llama_shadow::kv_type_k()       const { return pimpl->kv_type_k; }
 ggml_type llama_shadow::kv_type_v()       const { return pimpl->kv_type_v; }
 bool      llama_shadow::uses_pinned_staging() const { return pimpl->staging_pinned; }
+
+//
+// llama_shadow_calib
+//
+
+std::unique_ptr<llama_shadow_calib> llama_shadow_calib::load(const std::string & path) {
+    gguf_init_params ip = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context * raw = gguf_init_from_file(path.c_str(), ip);
+    if (!raw) {
+        throw std::runtime_error("llama_shadow_calib: cannot read GGUF " + path);
+    }
+    gguf_context_ptr ctx(raw);
+
+    auto key = [&](const char * name) {
+        const int64_t id = gguf_find_key(raw, (std::string("shadow_calib.") + name).c_str());
+        if (id < 0) {
+            throw std::runtime_error(std::string("llama_shadow_calib: missing key shadow_calib.") + name);
+        }
+        return id;
+    };
+    auto get_str = [&](const char * name) {
+        const int64_t id = key(name);
+        if (gguf_get_kv_type(raw, id) != GGUF_TYPE_STRING) {
+            throw std::runtime_error(std::string("llama_shadow_calib: shadow_calib.") + name + " is not a string");
+        }
+        return std::string(gguf_get_val_str(raw, id));
+    };
+    auto get_u32 = [&](const char * name) {
+        const int64_t id = key(name);
+        if (gguf_get_kv_type(raw, id) != GGUF_TYPE_UINT32) {
+            throw std::runtime_error(std::string("llama_shadow_calib: shadow_calib.") + name + " is not uint32");
+        }
+        return gguf_get_val_u32(raw, id);
+    };
+    struct arr { const void * data; size_t n; };
+    auto get_arr = [&](const char * name, gguf_type type) {
+        const int64_t id = key(name);
+        if (gguf_get_kv_type(raw, id) != GGUF_TYPE_ARRAY || gguf_get_arr_type(raw, id) != type) {
+            throw std::runtime_error(std::string("llama_shadow_calib: shadow_calib.") + name + " has the wrong type");
+        }
+        return arr { gguf_get_arr_data(raw, id), gguf_get_arr_n(raw, id) };
+    };
+
+    if (get_u32("version") != 1) {
+        throw std::runtime_error("llama_shadow_calib: unsupported shadow_calib.version (expected 1)");
+    }
+
+    auto c = std::make_unique<llama_shadow_calib>();
+    c->path = path;
+
+    const std::string score = get_str("score");
+    if (score == "softmax") {
+        c->kind = score_kind::softmax;
+    } else if (score == "logit") {
+        c->kind = score_kind::logit;
+    } else {
+        throw std::runtime_error("llama_shadow_calib: unknown shadow_calib.score '" + score + "'");
+    }
+    const std::string in_dtype = get_str("input_dtype");
+    if (in_dtype != "f32" && in_dtype != "f16") {
+        throw std::runtime_error("llama_shadow_calib: unknown shadow_calib.input_dtype '" + in_dtype + "'");
+    }
+    c->round_f16 = in_dtype == "f16";
+    c->source    = get_str("source");
+
+    const size_t n_vis = get_u32("n_visits");
+    const arr ne = get_arr("n_edges", GGUF_TYPE_INT32);
+    const arr ev = get_arr("edges",   GGUF_TYPE_FLOAT64);
+    const arr rv = get_arr("rates",   GGUF_TYPE_FLOAT32);
+    if (n_vis == 0 || ne.n != n_vis) {
+        throw std::runtime_error("llama_shadow_calib: n_edges length does not match n_visits");
+    }
+    const int32_t * ne_p = (const int32_t *) ne.data;
+    const double  * ev_p = (const double  *) ev.data;
+    const float   * rv_p = (const float   *) rv.data;
+    size_t e_off = 0;
+    size_t r_off = 0;
+    c->edges.resize(n_vis);
+    c->rates.resize(n_vis);
+    for (size_t v = 0; v < n_vis; ++v) {
+        const int32_t n = ne_p[v];
+        if (n < 2 || e_off + (size_t) n > ev.n || r_off + (size_t) (n - 1) > rv.n) {
+            throw std::runtime_error(format("llama_shadow_calib: visit %zu has a bad edge count %d", v, n));
+        }
+        c->edges[v].assign(ev_p + e_off, ev_p + e_off + n);
+        c->rates[v].assign(rv_p + r_off, rv_p + r_off + n - 1);
+        e_off += n;
+        r_off += n - 1;
+        for (int32_t i = 0; i < n; ++i) {
+            if (!std::isfinite(c->edges[v][i]) || (i > 0 && !(c->edges[v][i] > c->edges[v][i - 1]))) {
+                throw std::runtime_error(format("llama_shadow_calib: visit %zu edges are not finite and increasing", v));
+            }
+        }
+        for (int32_t i = 0; i + 1 < n; ++i) {
+            const float r = c->rates[v][i];
+            if (!(r >= 0.0f && r <= 1.0f) || (i > 0 && r < c->rates[v][i - 1])) {
+                throw std::runtime_error(format("llama_shadow_calib: visit %zu rates are not nondecreasing in [0, 1]", v));
+            }
+        }
+    }
+    if (e_off != ev.n || r_off != rv.n) {
+        throw std::runtime_error("llama_shadow_calib: edges/rates lengths do not match n_edges");
+    }
+
+    const arr pv = get_arr("probe.visit",    GGUF_TYPE_INT32);
+    const arr ps = get_arr("probe.score",    GGUF_TYPE_FLOAT32);
+    const arr pe = get_arr("probe.expected", GGUF_TYPE_FLOAT32);
+    if (pv.n == 0 || pv.n != ps.n || pv.n != pe.n) {
+        throw std::runtime_error("llama_shadow_calib: probe arrays are empty or of different lengths");
+    }
+    c->probe_visit.assign((const int32_t *) pv.data, (const int32_t *) pv.data + pv.n);
+    c->probe_score.assign((const float *) ps.data, (const float *) ps.data + ps.n);
+    c->probe_expected.assign((const float *) pe.data, (const float *) pe.data + pe.n);
+    for (int32_t v : c->probe_visit) {
+        if (v < 0 || (size_t) v >= n_vis) {
+            throw std::runtime_error("llama_shadow_calib: probe visit out of range");
+        }
+    }
+    const size_t bad = c->count_probe_mismatches();
+    if (bad != 0) {
+        throw std::runtime_error(format("llama_shadow_calib: %zu of %zu probes disagree with the NumPy lookup", bad, pv.n));
+    }
+    return c;
+}
+
+float llama_shadow_calib::apply(int32_t visit, float score) const {
+    const auto & e = edges[visit];
+    const auto & r = rates[visit];
+    const float s = round_f16 ? ggml_fp16_to_fp32(ggml_fp32_to_fp16(score)) : score;
+    // NumPy: clip(searchsorted(e, s, side="right") - 1, 0, n - 2). NaN sorts last there; std::upper_bound also
+    // returns end() for NaN because every comparison with it is false.
+    const ptrdiff_t ub = std::upper_bound(e.begin(), e.end(), (double) s) - e.begin();
+    const ptrdiff_t b  = std::min<ptrdiff_t>(std::max<ptrdiff_t>(ub - 1, 0), (ptrdiff_t) r.size() - 1);
+    return r[b];
+}
+
+bool llama_shadow_calib::hint_scores(const llama_shadow_output & out, int32_t t, int32_t v, std::vector<float> & dst) const {
+    const size_t base = ((size_t) t * out.n_visits + v) * out.n_expert_used;
+    const std::vector<float> & src = kind == score_kind::logit ? out.topk_logits : out.scores;
+    if (v < 0 || v >= n_visits() || src.size() < base + out.n_expert_used) {
+        return false;
+    }
+    dst.resize(out.n_expert_used);
+    for (int32_t i = 0; i < out.n_expert_used; ++i) {
+        dst[i] = apply(v, src[base + i]);
+    }
+    return true;
+}
+
+size_t llama_shadow_calib::count_probe_mismatches() const {
+    size_t bad = 0;
+    for (size_t i = 0; i < probe_visit.size(); ++i) {
+        const float got = apply(probe_visit[i], probe_score[i]);
+        if (std::memcmp(&got, &probe_expected[i], sizeof(float)) != 0) {
+            ++bad;
+        }
+    }
+    return bad;
+}

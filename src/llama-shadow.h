@@ -18,6 +18,7 @@ struct llama_shadow_params {
     ggml_type type_k            = GGML_TYPE_F32; // GGML_TYPE_COUNT = auto (F16 for F16 weights, else F32)
     ggml_type type_v            = GGML_TYPE_F32; // GGML_TYPE_COUNT = auto
     bool      keep_full_outputs = false; // copy full [T, V, E] logits and softmax probs
+    bool      topk_logits       = false; // also return the router logits of the top-k experts (for logit calibration)
 
     ggml_backend_sched_eval_callback cb_eval    = nullptr;
     void *                           cb_eval_ud = nullptr;
@@ -32,8 +33,40 @@ struct llama_shadow_output {
     // token-major: index = ((t * n_visits) + v) * stride + j
     std::vector<int32_t> ids;    // [T * V * k] descending top-k expert IDs
     std::vector<float>   scores; // [T * V * k] top-k probabilities from full E-way softmax
+    std::vector<float>   topk_logits; // [T * V * k] router logits of the top-k experts, when params.topk_logits
     std::vector<float>   logits; // [T * V * E] when keep_full_outputs
     std::vector<float>   probs;  // [T * V * E] when keep_full_outputs
+};
+
+// Per-visit monotone binned calibration map (llamacpp/convert_calib.py sidecar GGUF): shadow score of a predicted
+// expert -> P(the target selects that expert at that visit), as inkling/calibrate_scores.py fits it and
+// llamacpp/shadow_mct.py --calib applies it:  b = clip(upper_bound(edges[v], s) - 1, 0, n_edges[v] - 2); P = rates[v][b].
+struct llama_shadow_calib {
+    enum class score_kind { softmax, logit };
+
+    score_kind  kind      = score_kind::softmax; // which shadow score the map was fitted on
+    bool        round_f16 = false;               // round the runtime score to F16 before lookup (fit used F16 scores)
+    std::string path;
+    std::string source;                          // source .npz name and sha256
+
+    std::vector<std::vector<double>> edges;      // [visit][n_edges], strictly increasing
+    std::vector<std::vector<float>>  rates;      // [visit][n_edges - 1], nondecreasing in [0, 1]
+
+    std::vector<int32_t> probe_visit;            // NumPy reference lookups stored in the sidecar
+    std::vector<float>   probe_score;
+    std::vector<float>   probe_expected;
+
+    // Loads and validates the sidecar; throws std::runtime_error on a malformed map or any probe mismatch.
+    LLAMA_API static std::unique_ptr<llama_shadow_calib> load(const std::string & path);
+
+    LLAMA_API float  apply(int32_t visit, float score) const;
+    // Calibrated scores of the top-k hint at (token t, visit v) of a shadow eval, in the IDs' order. Returns false if
+    // the output lacks the score the map needs (a logit map needs an eval with llama_shadow_params::topk_logits).
+    LLAMA_API bool   hint_scores(const llama_shadow_output & out, int32_t t, int32_t v, std::vector<float> & dst) const;
+    LLAMA_API size_t count_probe_mismatches() const;
+
+    int32_t      n_visits()   const { return (int32_t) edges.size(); }
+    const char * score_name() const { return kind == score_kind::logit ? "logit" : "softmax"; }
 };
 
 class llama_shadow {
