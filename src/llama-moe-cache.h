@@ -76,6 +76,11 @@ struct llama_moe_hint_queue_stats {
 
 // Thread-safe bounded nonblocking producer inbox + single-scheduler-thread sparse destination timeline.
 // Exposed for direct unit testing of queue semantics without requiring a full target model.
+// Size check for one MCT1 record (il, n_used, n_ids, ids[n_ids]) read as replay hints. A recorded trace holds
+// n_tokens * n_used IDs per lookup, but a gated hint file (llamacpp/shadow_mct.py --gate/--calib) keeps only the experts
+// that pass the gate, so n_ids need not be a multiple of n_used: any 0 <= n_ids <= max_batch * n_expert_used is valid.
+LLAMA_API bool llama_moe_mct1_record_size_ok(int32_t n_used, int32_t n_ids, int32_t n_expert_used, int32_t max_batch);
+
 class LLAMA_API llama_moe_hint_queue {
 public:
     struct issued_hint {

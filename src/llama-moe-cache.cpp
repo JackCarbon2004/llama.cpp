@@ -1387,8 +1387,7 @@ struct llama_moe_cache::impl {
             const int32_t n_used = record[1];
             const int32_t n_ids = record[2];
             const layer & l = layers[il];
-            if (l.ig < 0 || n_used < 0 || n_used > n_expert_used || n_ids < 0 || n_ids > max_batch*n_used ||
-                    (n_ids > 0 && n_ids % n_used != 0)) {
+            if (l.ig < 0 || !llama_moe_mct1_record_size_ok(n_used, n_ids, n_expert_used, (int32_t) max_batch)) {
                 stop_prefetch("invalid MCT1 record size or uncached layer");
                 return;
             }
@@ -1868,4 +1867,10 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
         res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size;
     }
     return res;
+}
+
+bool llama_moe_mct1_record_size_ok(int32_t n_used, int32_t n_ids, int32_t n_expert_used, int32_t max_batch) {
+    // Gated hint records may hold fewer IDs than n_used (2026-11-24: the old n_ids % n_used == 0 rule stopped every
+    // gated or calibrated replay at lookup 0).
+    return n_used >= 0 && n_used <= n_expert_used && n_ids >= 0 && (int64_t) n_ids <= (int64_t) max_batch * n_expert_used;
 }

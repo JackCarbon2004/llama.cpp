@@ -747,6 +747,69 @@ bool test_calib_shadow(const std::string & model_path, const std::string & calib
     return true;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// MCT1 replay records (LLAMA_MOE_CACHE_PREFETCH)
+// ---------------------------------------------------------------------------------------------------------------
+
+bool test_mct1_gated_record_sizes() {
+    const int32_t k = 8, mb = 32;
+    // recorded trace records: n_tokens * n_used IDs
+    CHECK(llama_moe_mct1_record_size_ok(8, 8, k, mb));
+    CHECK(llama_moe_mct1_record_size_ok(8, 32 * 8, k, mb));
+    // gated hint records (shadow_mct.py --gate/--calib): fewer IDs than n_used, including none; these stopped every
+    // gated replay at lookup 0 before the fix
+    CHECK(llama_moe_mct1_record_size_ok(8, 3, k, mb));
+    CHECK(llama_moe_mct1_record_size_ok(8, 0, k, mb));
+    CHECK(llama_moe_mct1_record_size_ok(3, 3, k, mb));   // writer since the fix: n_used = len(ids)
+    CHECK(llama_moe_mct1_record_size_ok(0, 0, k, mb));
+    // still rejected
+    CHECK(!llama_moe_mct1_record_size_ok(9, 8, k, mb));
+    CHECK(!llama_moe_mct1_record_size_ok(-1, 0, k, mb));
+    CHECK(!llama_moe_mct1_record_size_ok(8, -1, k, mb));
+    CHECK(!llama_moe_mct1_record_size_ok(8, 32 * 8 + 1, k, mb));
+    return true;
+}
+
+// Every record of an MCT1 file (a trace or a hint file) passes the reader's size check.
+bool test_mct1_file(const std::string & path) {
+    FILE * f = std::fopen(path.c_str(), "rb");
+    CHECK(f != nullptr);
+    std::vector<uint8_t> b;
+    uint8_t buf[1 << 16];
+    for (size_t n; (n = std::fread(buf, 1, sizeof(buf), f)) > 0; ) {
+        b.insert(b.end(), buf, buf + n);
+    }
+    std::fclose(f);
+    auto u32 = [&](size_t o) { uint32_t v; std::memcpy(&v, b.data() + o, 4); return v; };
+    CHECK(b.size() >= 16 && std::memcmp(b.data(), "MCT1", 4) == 0);
+    const uint32_t n_layer = u32(4), n_used = u32(8), n_group = u32(12);
+    size_t o = 16;
+    for (uint32_t g = 0; g < n_group; ++g) {  // header layout as in llamacpp/shadow_mct.py read_mct
+        CHECK(o + 12 <= b.size());
+        o += 12 + 4 * (size_t) u32(o + 8) + 16 + 24;
+        CHECK(o + 4 <= b.size());
+        o += 4 + 8 * (size_t) u32(o);
+    }
+    size_t n_rec = 0, n_short = 0, n_ids_total = 0;
+    while (o < b.size()) {
+        CHECK(o + 12 <= b.size());
+        int32_t r[3];
+        std::memcpy(r, b.data() + o, 12);
+        o += 12;
+        CHECK(r[0] >= 0 && (uint32_t) r[0] < n_layer);
+        CHECK(llama_moe_mct1_record_size_ok(r[1], r[2], (int32_t) n_used, 32));
+        CHECK(o + 4 * (size_t) r[2] <= b.size());
+        o += 4 * (size_t) r[2];
+        n_rec++;
+        n_short += r[2] < (int32_t) n_used;
+        n_ids_total += r[2];
+    }
+    CHECK(n_rec > 0);
+    std::printf("  mct1 %s: %zu records, %.2f IDs per record, %zu shorter than n_used = %u, all pass the reader's size check\n",
+            path.c_str(), n_rec, (double) n_ids_total / n_rec, n_short, n_used);
+    return true;
+}
+
 void run_test(const char * name, bool ok) {
     if (ok) {
         std::printf("[PASS] %s\n", name);
@@ -761,12 +824,15 @@ void run_test(const char * name, bool ok) {
 int main(int argc, char ** argv) {
     std::string model_path;
     std::vector<std::string> calib_paths;
+    std::vector<std::string> mct_paths;
     bool cpu_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
             model_path = argv[++i];
         } else if (std::strcmp(argv[i], "--calib") == 0 && i + 1 < argc) {
             calib_paths.push_back(argv[++i]);
+        } else if (std::strcmp(argv[i], "--mct") == 0 && i + 1 < argc) {
+            mct_paths.push_back(argv[++i]);
         } else if (std::strcmp(argv[i], "--cpu") == 0) {
             cpu_only = true;
         }
@@ -783,6 +849,10 @@ int main(int argc, char ** argv) {
     run_test("replay_parity_matched_avail",    test_replay_parity_matched_availability());
     run_test("concurrent_producer_consumer",   test_concurrent_producer_consumer());
     run_test("calib_synthetic_map",            test_calib_synthetic());
+    run_test("mct1_gated_record_sizes",        test_mct1_gated_record_sizes());
+    for (const auto & mp : mct_paths) {
+        run_test("mct1_file_records",          test_mct1_file(mp));
+    }
     for (const auto & cp : calib_paths) {
         run_test("calib_sidecar_probes",       test_calib_sidecar(cp));
     }
