@@ -986,6 +986,10 @@ public:
     ggml_tensor * get_embd()        const { return t_embd; }
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
+    ggml_tensor * get_route_logits() const { return t_route_logits; }
+    ggml_tensor * get_route_probs()  const { return t_route_probs; }
+    ggml_tensor * get_route_ids()    const { return t_route_ids; }
+    ggml_tensor * get_route_scores() const { return t_route_scores; }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
 
@@ -1027,6 +1031,10 @@ public:
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_route_logits = nullptr; // [n_expert, n_visits, n_tokens] shadow router logits
+    ggml_tensor * t_route_probs  = nullptr; // [n_expert, n_visits, n_tokens] shadow full-way softmax
+    ggml_tensor * t_route_ids    = nullptr; // [n_expert_used, n_visits, n_tokens] shadow top-k expert IDs
+    ggml_tensor * t_route_scores = nullptr; // [n_expert_used, n_visits, n_tokens] shadow top-k probabilities
 
     std::vector<ggml_tensor *> t_layer_inp;
 

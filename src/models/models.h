@@ -2581,6 +2581,48 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+// route-only Inkling 2 shadow predictor (tokens only, no LM head, per-visit KV over shared physical blocks)
+struct llama_model_inkling2_shadow : public llama_model_base {
+    llama_model_inkling2_shadow(const struct llama_model_params & params) : llama_model_base(params) {}
+    void load_vocab(llama_model_loader & ml) override;
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    void post_arch_tensors(llama_model_loader & ml) override;
+    uint32_t graph_nodes_per_tensor() const override { return 48; }
+
+    int n_layer_phys() const { return n_phys; }
+    int layer_phys(int il) const;
+    int n_visits() const { return (int) schedule_target_slot.size(); }
+
+    uint32_t schema_version = 0;
+    uint32_t n_vocab        = 0;
+    int      n_phys         = 0;
+    uint32_t core_start     = 0;
+    uint32_t core_end       = 0;
+    uint32_t n_passes       = 0;
+    uint32_t gate_rank      = 0;
+    uint32_t anchor_dim     = 0;
+    bool     anchor_zeros   = false;
+
+    std::string line;
+    std::string stage;
+    std::string checkpoint_sha256;
+    std::string target_tokenizer;
+
+    std::vector<uint32_t> schedule_phys;
+    std::vector<uint32_t> schedule_pass;
+    std::vector<uint32_t> schedule_target_slot;
+
+    // indexed by physical layer - core_start
+    std::vector<llama_model_inkling2::loop_layer> loop_layers;
+
+    struct graph : public llm_graph_context {
+        graph(const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 struct llama_model_lfm2 : public llama_model_base {
     llama_model_lfm2(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
