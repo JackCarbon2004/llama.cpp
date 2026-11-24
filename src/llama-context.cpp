@@ -165,8 +165,10 @@ struct llama_context::shadow_controller {
 
             // Validate target/shadow contract before activating live hints
             const auto & thp = target_model.hparams;
-            if (sh->n_vocab() != (uint32_t) target_model.vocab.n_tokens()) {
-                throw std::runtime_error(format("vocab mismatch: shadow=%u target=%u",
+            // The shadow's embedding may be padded past the tokenizer (Inkling: 201024 rows vs 200058 tokens);
+            // every target token id must have a shadow row, so the shadow needs at least the target's vocab.
+            if (sh->n_vocab() < (uint32_t) target_model.vocab.n_tokens()) {
+                throw std::runtime_error(format("vocab mismatch: shadow=%u < target=%u",
                         sh->n_vocab(), (uint32_t) target_model.vocab.n_tokens()));
             }
             if (sh->n_expert() != (int32_t) thp.n_expert) {
