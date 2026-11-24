@@ -8,10 +8,8 @@ int llama_model_inkling2_shadow::layer_phys(int il) const {
 }
 
 void llama_model_inkling2_shadow::load_vocab(llama_model_loader & ml) {
-    // Route-only shadow GGUFs omit tokenizer arrays and carry target_tokenizer identity + vocab_size.
-    if (gguf_find_key(ml.metadata, LLM_KV(arch)(LLM_KV_TOKENIZER_MODEL).c_str()) >= 0) {
-        llama_model_base::load_vocab(ml);
-    }
+    // Route-only shadow GGUFs omit tokenizer arrays; llama_vocab::load maps missing tokenizer.ggml.model to LLAMA_VOCAB_TYPE_NONE.
+    llama_model_base::load_vocab(ml);
 }
 
 void llama_model_inkling2_shadow::load_arch_hparams(llama_model_loader & ml) {
@@ -206,6 +204,22 @@ llama_model_inkling2_shadow::graph::graph(const llm_graph_params & params) : llm
         return t->type == GGML_TYPE_F32 ? t : ggml_cast(ctx0, t, GGML_TYPE_F32);
     };
 
+    const bool exact_f32 = model.tok_embd->type == GGML_TYPE_F32;
+    auto shadow_mm = [&](ggml_tensor * a, ggml_tensor * b) -> ggml_tensor * {
+        ggml_tensor * res = ggml_mul_mat(ctx0, a, b);
+        if (exact_f32 || a->type == GGML_TYPE_F32) {
+            ggml_prec_set_acc(res, GGML_PREC_F32);
+        }
+        return res;
+    };
+    auto shadow_mm_id = [&](ggml_tensor * a, ggml_tensor * b, ggml_tensor * ids) -> ggml_tensor * {
+        ggml_tensor * res = ggml_mul_mat_id(ctx0, a, b, ids);
+        if (exact_f32 || a->type == GGML_TYPE_F32) {
+            ggml_prec_set_acc(res, GGML_PREC_F32);
+        }
+        return res;
+    };
+
     // Match PyTorch inkling/shadow/model.py::read_states(saved, query)
     // list: S tensors of [W, T], query: [W, Q] -> returns [W, Q, T]
     auto read_states = [&](const std::vector<ggml_tensor *> & list, ggml_tensor * query) -> ggml_tensor * {
@@ -220,11 +234,11 @@ llama_model_inkling2_shadow::graph::graph(const llm_graph_params & params) : llm
         ggml_tensor * queries = ggml_repeat(ctx0, q, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, q->ne[1], n_tokens));
 
         // states: [W, S, T], queries: [W, Q, T] -> scores: [S, Q, T]
-        ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
+        ggml_tensor * scores = shadow_mm(states, queries);
         scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f / sqrtf((float) n_embd), 0.0f);
 
         // states^T: [S, W, T], scores: [S, Q, T] -> [W, Q, T]
-        return ggml_mul_mat(ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
+        return shadow_mm(ggml_cont(ctx0, ggml_transpose(ctx0, states)), scores);
     };
 
     // Match PyTorch nn.LayerNorm(width) (eps = 1e-5)
@@ -238,9 +252,9 @@ llama_model_inkling2_shadow::graph::graph(const llm_graph_params & params) : llm
     // Match PyTorch inkling/shadow/model.py::MessageGate.forward(x, message)
     auto message_gate = [&](ggml_tensor * cur, ggml_tensor * msg, const llama_model_inkling2::loop_layer & loop, int ctrl) -> ggml_tensor * {
         ggml_tensor * gate_in = ggml_concat(ctx0, ggml_rms_norm(ctx0, cur, 1e-6f), ggml_rms_norm(ctx0, msg, 1e-6f), 0);
-        ggml_tensor * z       = ggml_mul_mat(ctx0, loop.ctrl_down[ctrl], gate_in);
-        ggml_tensor * forget  = ggml_tanh(ctx0, ggml_mul_mat(ctx0, loop.ctrl_forget[ctrl], z));
-        ggml_tensor * gain    = ggml_tanh(ctx0, ggml_mul_mat(ctx0, loop.ctrl_gain[ctrl],   z));
+        ggml_tensor * z       = shadow_mm(loop.ctrl_down[ctrl], gate_in);
+        ggml_tensor * forget  = ggml_tanh(ctx0, shadow_mm(loop.ctrl_forget[ctrl], z));
+        ggml_tensor * gain    = ggml_tanh(ctx0, shadow_mm(loop.ctrl_gain[ctrl],   z));
         ggml_tensor * keep    = ggml_scale_bias(ctx0, forget, -1.0f, 1.0f); // 1 - tanh(forget(z))
         return ggml_add(ctx0, ggml_mul(ctx0, keep, cur), ggml_mul(ctx0, gain, msg));
     };
@@ -313,14 +327,17 @@ llama_model_inkling2_shadow::graph::graph(const llm_graph_params & params) : llm
         }
 
         // 4-head causal self-attention with per-visit KV slot `il`
-        ggml_tensor * Qcur = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, layer.wq, inputs[0]), n_embd_head_k, n_head,    n_tokens);
-        ggml_tensor * Kcur = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, layer.wk, inputs[1]), n_embd_head_k, n_head_kv, n_tokens);
-        ggml_tensor * Vcur = ggml_reshape_3d(ctx0, ggml_mul_mat(ctx0, layer.wv, inputs[2]), n_embd_head_v, n_head_kv, n_tokens);
+        ggml_tensor * Qcur = ggml_reshape_3d(ctx0, shadow_mm(layer.wq, inputs[0]), n_embd_head_k, n_head,    n_tokens);
+        ggml_tensor * Kcur = ggml_reshape_3d(ctx0, shadow_mm(layer.wk, inputs[1]), n_embd_head_k, n_head_kv, n_tokens);
+        ggml_tensor * Vcur = ggml_reshape_3d(ctx0, shadow_mm(layer.wv, inputs[2]), n_embd_head_v, n_head_kv, n_tokens);
 
         ggml_tensor * delta = build_attn(inp_attn,
                 layer.wo, nullptr, nullptr,
                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
                 1.0f / sqrtf((float) n_embd_head_k), il);
+        if (exact_f32 && delta->op == GGML_OP_MUL_MAT) {
+            ggml_prec_set_acc(delta, GGML_PREC_F32);
+        }
 
         // Block-attention residual boundary
         ggml_tensor * residual = nullptr;
@@ -353,11 +370,11 @@ llama_model_inkling2_shadow::graph::graph(const llm_graph_params & params) : llm
 
         // Tiny experts: exact GELU (ggml_gelu_erf), indexed weights + indexed biases, no gated up-proj
         ggml_tensor * h3   = ggml_reshape_3d(ctx0, h, n_embd, 1, n_tokens);
-        ggml_tensor * up   = ggml_mul_mat_id(ctx0, layer.ffn_up_exps, h3, selected_cont);
+        ggml_tensor * up   = shadow_mm_id(layer.ffn_up_exps, h3, selected_cont);
         up = ggml_add_id(ctx0, up, as_f32(layer.ffn_up_exps_b), selected_cont);
         up = ggml_gelu_erf(ctx0, up);
 
-        ggml_tensor * down = ggml_mul_mat_id(ctx0, layer.ffn_down_exps, up, selected_cont);
+        ggml_tensor * down = shadow_mm_id(layer.ffn_down_exps, up, selected_cont);
         down = ggml_add_id(ctx0, down, as_f32(layer.ffn_down_exps_b), selected_cont);
         down = ggml_mul(ctx0, down, weights);
 

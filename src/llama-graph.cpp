@@ -3201,7 +3201,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
         cb(kq, "kq", il);
 
-        ggml_prec_set_acc(kq, GGML_PREC_BF16);
+        if (model.arch == LLM_ARCH_INKLING2_SHADOW && k->type == GGML_TYPE_F32) {
+            ggml_prec_set_acc(kq, GGML_PREC_F32);
+        } else {
+            ggml_prec_set_acc(kq, GGML_PREC_BF16);
+        }
 
         if (model.arch == LLM_ARCH_GROK) {
             // need to do the following:
@@ -3241,6 +3245,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
 
         ggml_tensor * kqv = ggml_mul_mat(ctx0, v, kq);
+        if (model.arch == LLM_ARCH_INKLING2_SHADOW && v->type == GGML_TYPE_F32) {
+            ggml_prec_set_acc(kqv, GGML_PREC_F32);
+        }
         cb(kqv, "kqv", il);
 
         // for MLA with the absorption optimization, we need to "decompress" from MQA back to MHA
