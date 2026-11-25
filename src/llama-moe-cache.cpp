@@ -433,6 +433,9 @@ void llama_moe_hint_queue::configure(const llama_moe_hint_queue_config & cfg) {
     sched_stats_ = {};
     sched_stats_.lead_sum_by_visit.assign(cfg_.schedule_target_slot.size(), 0);
     sched_stats_.lead_count_by_visit.assign(cfg_.schedule_target_slot.size(), 0);
+    sched_stats_.missed_deadline_by_visit.assign(cfg_.schedule_target_slot.size(), 0);
+    sched_stats_.submit_to_need_us_by_visit.assign(cfg_.schedule_target_slot.size(), 0);
+    sched_stats_.need_matched_by_visit.assign(cfg_.schedule_target_slot.size(), 0);
 }
 
 bool llama_moe_hint_queue::validate_hint(const llama_moe_hint & h) const {
@@ -564,6 +567,10 @@ void llama_moe_hint_queue::drain(uint64_t epoch, int32_t cur_pos, int32_t cur_vi
                 sched_stats_.dest_had_hint++;
                 sched_stats_.need_matched_count++;
                 sched_stats_.submit_to_need_us_sum += std::max<int64_t>(0, now_us - it->second.hint.submit_us);
+                if ((size_t) cur_visit < sched_stats_.need_matched_by_visit.size()) {
+                    sched_stats_.submit_to_need_us_by_visit[cur_visit] += std::max<int64_t>(0, now_us - it->second.hint.submit_us);
+                    sched_stats_.need_matched_by_visit[cur_visit]++;
+                }
                 sched_stats_.issue_to_need_us_sum  += std::max<int64_t>(0, now_us - it->second.first_issue_us);
             } else {
                 sched_stats_.retired_passed++;
@@ -576,6 +583,9 @@ void llama_moe_hint_queue::drain(uint64_t epoch, int32_t cur_pos, int32_t cur_vi
         sched_stats_.dest_seen++;
         if (!cur_had_issued_hint) {
             sched_stats_.dest_missed_deadline++;
+            if ((size_t) cur_visit < sched_stats_.missed_deadline_by_visit.size()) {
+                sched_stats_.missed_deadline_by_visit[cur_visit]++;
+            }
         }
     }
     has_last_ord_ = true;
@@ -1716,6 +1726,22 @@ struct llama_moe_cache::impl {
                 }
                 LLAMA_LOG_INFO("llama_moe_cache: live_hints: mean_lead_by_visit[%zu] = %s\n",
                     qs.lead_count_by_visit.size(), per_visit.c_str());
+            }
+            if (!qs.missed_deadline_by_visit.empty()) {
+                std::string missed, need;
+                for (size_t v = 0; v < qs.missed_deadline_by_visit.size(); ++v) {
+                    char buf[24];
+                    snprintf(buf, sizeof(buf), "%s%zu", v ? "," : "", qs.missed_deadline_by_visit[v]);
+                    missed += buf;
+                    if (qs.need_matched_by_visit[v] > 0) {
+                        snprintf(buf, sizeof(buf), "%s%.2f", v ? "," : "", qs.submit_to_need_us_by_visit[v] / 1000.0 / qs.need_matched_by_visit[v]);
+                    } else {
+                        snprintf(buf, sizeof(buf), "%s-", v ? "," : "");
+                    }
+                    need += buf;
+                }
+                LLAMA_LOG_INFO("llama_moe_cache: live_hints: missed_deadline_by_visit[%zu] = %s\n", qs.missed_deadline_by_visit.size(), missed.c_str());
+                LLAMA_LOG_INFO("llama_moe_cache: live_hints: submit_to_need_ms_by_visit[%zu] = %s\n", qs.missed_deadline_by_visit.size(), need.c_str());
             }
         }
         if (stats_copy.hits > 0) {

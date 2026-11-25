@@ -386,6 +386,10 @@ extern "C" {
 
     // Set a callback to be called for each resulting node during graph compute
     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
+    // nosync = true: the callback's ask = false call comes right after the segment ending at that node is queued, without
+    // synchronizing the backend, so the callback may only queue asynchronous work on it (e.g. ggml_backend_tensor_get_async
+    // and ggml_backend_event_record). Default false: the backend is synchronized first and the node's data is readable.
+    GGML_API void                 ggml_backend_sched_set_eval_callback_nosync(ggml_backend_sched_t sched, bool nosync);
 
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);

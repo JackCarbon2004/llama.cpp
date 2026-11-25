@@ -201,7 +201,13 @@ llama_model_inkling2_shadow::graph::graph(const llm_graph_params & params) : llm
     // Small weights (norms, queries, biases) may be stored as F16 in compact GGUFs;
     // cast to F32 for elementwise/add_id/mix ops where CUDA/CPU kernels require F32.
     auto as_f32 = [&](ggml_tensor * t) -> ggml_tensor * {
-        return t->type == GGML_TYPE_F32 ? t : ggml_cast(ctx0, t, GGML_TYPE_F32);
+        if (t->type == GGML_TYPE_F32) {
+            return t;
+        }
+        if (auto it = m.f32_weights.find(t); it != m.f32_weights.end()) {
+            return it->second;
+        }
+        return ggml_cast(ctx0, t, GGML_TYPE_F32);
     };
 
     const bool exact_f32 = model.tok_embd->type == GGML_TYPE_F32;
@@ -291,6 +297,35 @@ llama_model_inkling2_shadow::graph::graph(const llm_graph_params & params) : llm
     visit_ids.reserve(n_vis);
 
     int visit_idx = 0;
+
+    // Chunked route outputs: after the last visit of each chunk, build and expand that chunk's outputs so they precede
+    // every later visit in graph order. Concatenation only copies and soft_max is per row, so the packed outputs equal
+    // the one-chunk graph's.
+    const std::vector<int32_t> & chunk_ends = m.route_chunk_ends;
+    const bool chunked = !chunk_ends.empty();
+    size_t chunk_idx = 0, chunk_first = 0;
+    std::vector<ggml_tensor *> chunk_logits, chunk_ids, chunk_probs, chunk_scores;
+    auto finish_chunk = [&]() {
+        std::vector<ggml_tensor *> lg(visit_logits.begin() + chunk_first, visit_logits.end());
+        std::vector<ggml_tensor *> id(visit_ids.begin()    + chunk_first, visit_ids.end());
+        const int64_t nv = (int64_t) lg.size();
+        ggml_tensor * cl = concat_tree(std::move(lg));          // [E, nv, T]
+        ggml_tensor * ci = concat_tree(std::move(id));          // [k, nv, T]
+        ggml_tensor * cp = ggml_soft_max(ctx0, cl);                // [E, nv, T]
+        ggml_tensor * cs = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, cp, 1, n_expert, nv * n_tokens),
+                                               ggml_reshape_2d(ctx0, ci, n_expert_used, nv * n_tokens)); // [1, k, nv*T]
+        ggml_build_forward_expand(gf, cs);
+        res->t_route_chunk_done.push_back(cs);
+        res->t_route_chunk_logits.push_back(cl);
+        res->t_route_chunk_ids.push_back(ci);
+        res->t_route_chunk_scores.push_back(ggml_reshape_3d(ctx0, cs, n_expert_used, nv, n_tokens));
+        chunk_logits.push_back(cl);
+        chunk_ids.push_back(ci);
+        chunk_probs.push_back(cp);
+        chunk_scores.push_back(res->t_route_chunk_scores.back());
+        chunk_first = visit_logits.size();
+        chunk_idx++;
+    };
 
     auto build_visit = [&](int il, int ip, ggml_tensor * x, std::vector<ggml_tensor *> & saved,
                            const std::pair<ggml_tensor *, ggml_tensor *> * previous,
@@ -394,6 +429,9 @@ llama_model_inkling2_shadow::graph::graph(const llm_graph_params & params) : llm
 
         visit_logits.push_back(ggml_reshape_3d(ctx0, logits, n_expert, 1, n_tokens));
         visit_ids.push_back(ggml_reshape_3d(ctx0, selected_cont, n_expert_used, 1, n_tokens));
+        if (chunked && chunk_idx < chunk_ends.size() && visit_idx == chunk_ends[chunk_idx]) {
+            finish_chunk();
+        }
         return out;
     };
 
@@ -448,13 +486,25 @@ llama_model_inkling2_shadow::graph::graph(const llm_graph_params & params) : llm
     //   t_route_probs:  [E, V, T] F32 (full E-way softmax per visit)
     //   t_route_ids:    [k, V, T] I32 (compact top-k IDs in descending logit order)
     //   t_route_scores: [k, V, T] F32 (top-k probabilities from full E-way softmax)
-    ggml_tensor * route_logits = concat_tree(std::move(visit_logits));
-    ggml_tensor * route_ids    = concat_tree(std::move(visit_ids));
-    ggml_tensor * route_probs  = ggml_soft_max(ctx0, route_logits);
+    ggml_tensor * route_logits = nullptr;
+    ggml_tensor * route_ids    = nullptr;
+    ggml_tensor * route_probs  = nullptr;
+    ggml_tensor * route_scores = nullptr;
+    if (chunked) {
+        GGML_ASSERT(chunk_idx == chunk_ends.size() && chunk_first == visit_logits.size());
+        route_logits = concat_tree(std::move(chunk_logits));
+        route_ids    = concat_tree(std::move(chunk_ids));
+        route_probs  = concat_tree(std::move(chunk_probs));
+        route_scores = concat_tree(std::move(chunk_scores));
+    } else {
+        route_logits = concat_tree(std::move(visit_logits));
+        route_ids    = concat_tree(std::move(visit_ids));
+        route_probs  = ggml_soft_max(ctx0, route_logits);
 
-    ggml_tensor * probs_flat  = ggml_reshape_3d(ctx0, route_probs, 1, n_expert, (int64_t) n_vis * n_tokens);
-    ggml_tensor * ids_flat    = ggml_reshape_2d(ctx0, route_ids, n_expert_used, (int64_t) n_vis * n_tokens);
-    ggml_tensor * route_scores = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, probs_flat, ids_flat), n_expert_used, n_vis, n_tokens);
+        ggml_tensor * probs_flat = ggml_reshape_3d(ctx0, route_probs, 1, n_expert, (int64_t) n_vis * n_tokens);
+        ggml_tensor * ids_flat   = ggml_reshape_2d(ctx0, route_ids, n_expert_used, (int64_t) n_vis * n_tokens);
+        route_scores = ggml_reshape_3d(ctx0, ggml_get_rows(ctx0, probs_flat, ids_flat), n_expert_used, n_vis, n_tokens);
+    }
 
     ggml_set_name(route_logits, "shadow_route_logits_all");
     ggml_set_name(route_probs,  "shadow_route_probs_all");

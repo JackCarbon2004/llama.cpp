@@ -1193,6 +1193,17 @@ struct ggml_backend_sched_split {
     struct ggml_cgraph graph;
 };
 
+// uid of the node range [j0, j1] of a split graph computed alone (eval callback segments). Deterministic, so a backend
+// that caches work per graph uid (CUDA graphs) reuses a segment exactly as it reuses the whole split; the top bit keeps
+// it apart from ggml_graph_next_uid() values.
+static uint64_t ggml_backend_sched_segment_uid(uint64_t split_uid, int j0, int j1) {
+    uint64_t x = split_uid * 0x9E3779B97F4A7C15ull ^ ((uint64_t) (uint32_t) j0 << 32 | (uint32_t) j1);
+    x ^= x >> 30; x *= 0xBF58476D1CE4E5B9ull;
+    x ^= x >> 27; x *= 0x94D049BB133111EBull;
+    x ^= x >> 31;
+    return x | (1ull << 63);
+}
+
 struct ggml_backend_sched {
     bool is_reset; // true if the scheduler has been reset since the last graph split
     bool is_alloc;
@@ -1236,6 +1247,7 @@ struct ggml_backend_sched {
 
     ggml_backend_sched_eval_callback callback_eval;
     void * callback_eval_user_data;
+    bool   callback_eval_nosync; // see ggml_backend_sched_set_eval_callback_nosync (calloc: false = synchronize)
 
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
@@ -2281,6 +2293,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
 
                 struct ggml_cgraph gv = ggml_graph_view(&split->graph, j0, j1 + 1);
+                if (split->graph.uid != 0) {
+                    gv.uid = ggml_backend_sched_segment_uid(split->graph.uid, j0, j1);
+                }
 
                 enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &gv);
                 if (ec != GGML_STATUS_SUCCESS) {
@@ -2288,7 +2303,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 }
 
                 // TODO: pass backend to the callback, then the user can decide if they want to synchronize
-                ggml_backend_synchronize(split_backend);
+                if (!sched->callback_eval_nosync) {
+                    ggml_backend_synchronize(split_backend);
+                }
 
                 if (need && !sched->callback_eval(t, false, sched->callback_eval_user_data)) {
                     break;
@@ -2514,6 +2531,11 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_eval = callback;
     sched->callback_eval_user_data = user_data;
+}
+
+void ggml_backend_sched_set_eval_callback_nosync(ggml_backend_sched_t sched, bool nosync) {
+    GGML_ASSERT(sched);
+    sched->callback_eval_nosync = nosync;
 }
 
 void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {

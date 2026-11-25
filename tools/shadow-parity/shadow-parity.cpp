@@ -220,6 +220,143 @@ static bool capture_residuals_cb(ggml_tensor * t, bool ask, void * user_data) {
     return true;
 }
 
+// Chunked release parity (--chunks SPEC): an unchunked and a chunked shadow, both in the live configuration (compact
+// outputs + top-k logits), run the same prefill and single-token decodes. Every decode's IDs, scores and top-k logits
+// must be bit-identical, both in the final output and in each chunk as the chunk callback saw it.
+int run_chunk_parity(const std::string & model_path, const int32_t * tokens, const int32_t * pos, int32_t T,
+                     int32_t prefill_len, bool use_cpu, bool kv_f16, const std::string & spec, int32_t bench_steps,
+                     bool lean) {
+    llama_shadow_params p;
+    p.n_gpu_layers = use_cpu ? 0 : 999;
+    p.type_k       = kv_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    p.type_v       = kv_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    p.topk_logits  = true;
+    p.lean_graph   = lean;
+    llama_shadow_params pa = p;
+    pa.lean_graph = false;    // reference: the graph as it was (in-graph casts, query repeat, one chunk)
+    auto a = llama_shadow::create(model_path, pa);
+    auto b = llama_shadow::create(model_path, p);
+    auto c = llama_shadow::create(model_path, p);   // candidate graph, unchunked (timing only)
+    if (!b->set_route_chunk_ends(b->chunk_ends_from_spec(spec))) {
+        std::fprintf(stderr, "invalid chunk spec '%s'\n", spec.c_str());
+        return 2;
+    }
+    const auto & ends = b->route_chunk_ends();
+    std::string es;
+    for (int32_t e : ends) {
+        es += (es.empty() ? "" : ",") + std::to_string(e);
+    }
+    const int32_t nv = a->n_visits(), k = a->n_expert_used();
+    const int32_t P = prefill_len > 0 ? std::min(prefill_len, T - 1) : T / 2;
+    std::printf("Chunk parity: reference = original unchunked graph, candidate = chunked%s\n", lean ? " lean graph (precast F32 weights)" : "");
+    std::printf("Chunk parity: spec '%s' -> %zu chunks, ends = %s; prefill %d, decodes %d (%s, kv=%s)\n", spec.c_str(),
+            ends.size(), es.c_str(), P, T - P, use_cpu ? "CPU" : "CUDA", kv_f16 ? "f16" : "f32");
+
+    auto same = [](const llama_shadow_output & x, const llama_shadow_output & y) {
+        return x.ids == y.ids &&
+               x.scores.size() == y.scores.size() &&
+               std::memcmp(x.scores.data(), y.scores.data(), x.scores.size() * sizeof(float)) == 0 &&
+               x.topk_logits.size() == y.topk_logits.size() &&
+               std::memcmp(x.topk_logits.data(), y.topk_logits.data(), x.topk_logits.size() * sizeof(float)) == 0;
+    };
+
+    llama_shadow_output oa, ob;
+    if (!a->eval(tokens, pos, P, oa) || !b->eval(tokens, pos, P, ob)) {
+        std::fprintf(stderr, "prefill failed\n");
+        return 1;
+    }
+    size_t bad_prefill = same(oa, ob) ? 0 : 1;
+
+    // snapshots of each chunk as released: ids, scores, logits for visits [v0, v1)
+    std::vector<int32_t> snap_ids;
+    std::vector<float>   snap_scores, snap_logits;
+    std::vector<int32_t> seen_ends;
+    llama_shadow_chunk_callback cb = [&](const llama_shadow_output & so, int32_t v0, int32_t v1) {
+        seen_ends.push_back(v1);
+        snap_ids.insert(snap_ids.end(), so.ids.begin() + (size_t) v0 * k, so.ids.begin() + (size_t) v1 * k);
+        snap_scores.insert(snap_scores.end(), so.scores.begin() + (size_t) v0 * k, so.scores.begin() + (size_t) v1 * k);
+        snap_logits.insert(snap_logits.end(), so.topk_logits.begin() + (size_t) v0 * k, so.topk_logits.begin() + (size_t) v1 * k);
+    };
+    size_t steps = 0, bad_final = 0, bad_snap = 0, bad_order = 0;
+    for (int32_t t = P; t < T; ++t) {
+        snap_ids.clear(); snap_scores.clear(); snap_logits.clear(); seen_ends.clear();
+        if (!a->eval(&tokens[t], &pos[t], 1, oa) || !b->eval(&tokens[t], &pos[t], 1, ob, cb)) {
+            std::fprintf(stderr, "decode %d failed\n", t);
+            return 1;
+        }
+        steps++;
+        bad_final += same(oa, ob) ? 0 : 1;
+        bad_order += seen_ends == ends ? 0 : 1;
+        const bool snap_ok = snap_ids == oa.ids && snap_scores.size() == oa.scores.size() &&
+            std::memcmp(snap_scores.data(), oa.scores.data(), snap_scores.size() * sizeof(float)) == 0 &&
+            std::memcmp(snap_logits.data(), oa.topk_logits.data(), snap_logits.size() * sizeof(float)) == 0;
+        bad_snap += snap_ok ? 0 : 1;
+    }
+    std::printf("Chunk parity: prefill outputs %s; %zu decodes: final outputs differ in %zu, released chunks differ in %zu, "
+                "chunk order wrong in %zu (%d visits x %d experts each)\n",
+            bad_prefill ? "DIFFER" : "identical", steps, bad_final, bad_snap, bad_order, nv, k);
+    const bool ok = bad_prefill == 0 && bad_final == 0 && bad_snap == 0 && bad_order == 0 && steps > 0;
+
+    if (bench_steps > 0) {
+        a->clear_kv();
+        b->clear_kv();
+        a->eval(tokens, pos, P, oa);
+        b->eval(tokens, pos, P, ob);
+        llama_shadow_output oc;
+        c->eval(tokens, pos, P, oc);
+        std::vector<double> ta, tb, tc, td, pa, pb, ca, cb2;
+        std::vector<std::vector<double>> rel(ends.size());
+        std::chrono::steady_clock::time_point t0;
+        size_t ci = 0;
+        llama_shadow_chunk_callback tcb = [&](const llama_shadow_output &, int32_t, int32_t) {
+            rel[ci++].push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        };
+        for (int32_t s = 0; s < bench_steps && P + s < (int32_t) a->n_ctx_train(); ++s) {
+            const llama_token tok = tokens[s % T];
+            const llama_pos   ps  = P + s;
+            auto t1 = std::chrono::steady_clock::now();
+            a->eval(&tok, &ps, 1, oa);
+            auto t2 = std::chrono::steady_clock::now();
+            ta.push_back(std::chrono::duration<double, std::milli>(t2 - t1).count());
+            pa.push_back(a->last_eval_profile().prep_us / 1000.0);
+            ca.push_back(a->last_eval_profile().compute_us / 1000.0);
+            ci = 0;
+            t0 = std::chrono::steady_clock::now();
+            b->eval(&tok, &ps, 1, ob, tcb);
+            tb.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+            pb.push_back(b->last_eval_profile().prep_us / 1000.0);
+            cb2.push_back(b->last_eval_profile().compute_us / 1000.0);
+            auto t3 = std::chrono::steady_clock::now();
+            c->eval(&tok, &ps, 1, oc);
+            td.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t3).count());
+        }
+        // chunked graph without the callback (one segment): cost of the extra output nodes alone
+        for (int32_t s = 0; s < bench_steps && P + (int32_t) ta.size() + s < (int32_t) a->n_ctx_train(); ++s) {
+            const llama_token tok = tokens[s % T];
+            const llama_pos   ps  = P + (llama_pos) ta.size() + s;
+            auto t1 = std::chrono::steady_clock::now();
+            b->eval(&tok, &ps, 1, ob);
+            tc.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count());
+        }
+        auto med = [](std::vector<double> v) { std::sort(v.begin(), v.end()); return v.empty() ? -1.0 : v[v.size() / 2]; };
+        auto mn  = [](const std::vector<double> & v) { return v.empty() ? -1.0 : *std::min_element(v.begin(), v.end()); };
+        std::string rs;
+        for (size_t c = 0; c < ends.size(); ++c) {
+            char buf[48];
+            std::snprintf(buf, sizeof(buf), "%s%d:%.3f", c ? "," : "", ends[c], med(rel[c]));
+            rs += buf;
+        }
+        std::printf("Chunk bench (%zu steps after %d-tok prefill, interleaved): unchunked (old graph) median %.3f ms (min %.3f); "
+                    "unchunked candidate median %.3f ms (min %.3f); chunked candidate median %.3f ms (min %.3f); "
+                    "chunk release median ms after eval start (end_visit:ms) = %s\n",
+                ta.size(), P, med(ta), mn(ta), med(td), mn(td), med(tb), mn(tb), rs.c_str());
+        std::printf("Chunk bench: chunked graph without callback median %.3f ms (min %.3f); host prep median %.3f / %.3f ms, "
+                    "sched compute median %.3f / %.3f ms (unchunked / chunked); graph builds %zu / %zu\n",
+                med(tc), mn(tc), med(pa), med(pb), med(ca), med(cb2), a->last_eval_profile().n_builds, b->last_eval_profile().n_builds);
+    }
+    return ok ? 0 : 1;
+}
+
 static void print_usage(const char * argv0) {
     std::fprintf(stderr,
         "Usage: %s --model <shadow.gguf> --fixture <ref.npz> [options]\n"
@@ -229,7 +366,9 @@ static void print_usage(const char * argv0) {
         "  --kv-f16                              use F16 KV cache (default: F32)\n"
         "  --check-residuals                     compare named residual checkpoints (full mode)\n"
         "  --allow-diff                          return 0 even when top-k sets differ (e.g. F16)\n"
-        "  --bench N                             time N incremental single-token decodes after prefill\n",
+        "  --bench N                             time N incremental single-token decodes after prefill\n"
+        "  --chunks SPEC                         chunked-release parity (unchunked vs chunked, bit for bit) and timing\n"
+        "  --lean                                with --chunks: candidate also uses precast F32 weights (lean_graph)\n",
         argv0);
 }
 
@@ -245,6 +384,8 @@ int main(int argc, char ** argv) {
     bool check_residuals = false;
     bool allow_diff = false;
     int32_t bench_steps = 0;
+    std::string chunks_spec;
+    bool lean = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -266,6 +407,10 @@ int main(int argc, char ** argv) {
             allow_diff = true;
         } else if (arg == "--bench" && i + 1 < argc) {
             bench_steps = std::atoi(argv[++i]);
+        } else if (arg == "--chunks" && i + 1 < argc) {
+            chunks_spec = argv[++i];
+        } else if (arg == "--lean") {
+            lean = true;
         } else {
             print_usage(argv[0]);
             return 2;
@@ -297,12 +442,19 @@ int main(int argc, char ** argv) {
         const float   * ref_probs  = prob_arr.as_f32();
         const int32_t * ref_topk   = topk_arr.as_i32();
 
+        if (!chunks_spec.empty()) {
+            const int rc = run_chunk_parity(model_path, tokens, pos, T, prefill_len, use_cpu, kv_f16, chunks_spec, bench_steps, lean);
+            llama_backend_free();
+            return rc;
+        }
+
         residual_capture cap;
         llama_shadow_params sparams;
         sparams.n_gpu_layers      = use_cpu ? 0 : 999;
         sparams.type_k            = kv_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
         sparams.type_v            = kv_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
         sparams.keep_full_outputs = true;
+        sparams.lean_graph        = lean;
         if (check_residuals && mode == "full") {
             sparams.cb_eval    = capture_residuals_cb;
             sparams.cb_eval_ud = &cap;

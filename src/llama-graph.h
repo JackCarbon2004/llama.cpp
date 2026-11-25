@@ -991,6 +991,12 @@ public:
     ggml_tensor * get_route_ids()    const { return t_route_ids; }
     ggml_tensor * get_route_scores() const { return t_route_scores; }
 
+    // chunked route outputs (inkling2_shadow with route_chunk_ends): per chunk, the node that completes it and its views
+    const std::vector<ggml_tensor *> & get_route_chunk_done()   const { return t_route_chunk_done; }
+    const std::vector<ggml_tensor *> & get_route_chunk_logits() const { return t_route_chunk_logits; }
+    const std::vector<ggml_tensor *> & get_route_chunk_ids()    const { return t_route_chunk_ids; }
+    const std::vector<ggml_tensor *> & get_route_chunk_scores() const { return t_route_chunk_scores; }
+
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
 
     ggml_cgraph  * get_gf()  const { return gf; }
@@ -1035,6 +1041,11 @@ public:
     ggml_tensor * t_route_probs  = nullptr; // [n_expert, n_visits, n_tokens] shadow full-way softmax
     ggml_tensor * t_route_ids    = nullptr; // [n_expert_used, n_visits, n_tokens] shadow top-k expert IDs
     ggml_tensor * t_route_scores = nullptr; // [n_expert_used, n_visits, n_tokens] shadow top-k probabilities
+
+    std::vector<ggml_tensor *> t_route_chunk_done;   // per chunk: last node computing its outputs
+    std::vector<ggml_tensor *> t_route_chunk_logits; // per chunk: [n_expert, n_chunk_visits, n_tokens]
+    std::vector<ggml_tensor *> t_route_chunk_ids;    // per chunk: [n_expert_used, n_chunk_visits, n_tokens]
+    std::vector<ggml_tensor *> t_route_chunk_scores; // per chunk: [n_expert_used, n_chunk_visits, n_tokens]
 
     std::vector<ggml_tensor *> t_layer_inp;
 

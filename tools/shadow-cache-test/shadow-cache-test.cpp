@@ -810,6 +810,74 @@ bool test_mct1_file(const std::string & path) {
     return true;
 }
 
+// Chunked release (LLAMA_SHADOW_CHUNKS) on a real shadow, synthetic tokens: unchunked and chunked shadows in the live
+// configuration agree bit for bit on every decode, in the final output and in each chunk as released, in order.
+bool test_chunked_release(const std::string & model_path, const std::string & spec, bool use_gpu) {
+    llama_shadow_params sp;
+    sp.n_gpu_layers = use_gpu ? 999 : 0;
+    sp.n_threads    = 2;
+    sp.type_k       = GGML_TYPE_COUNT;
+    sp.type_v       = GGML_TYPE_COUNT;
+    sp.topk_logits  = true;
+    llama_shadow_params sa = sp;
+    sa.lean_graph = false;    // reference: the original graph, one chunk
+    auto a = llama_shadow::create(model_path, sa);
+    auto b = llama_shadow::create(model_path, sp);
+    CHECK(a && b);
+    CHECK(b->set_route_chunk_ends(b->chunk_ends_from_spec(spec)));
+    const auto ends = b->route_chunk_ends();
+    CHECK(!ends.empty() && ends.back() == b->n_visits());
+    const int32_t k = a->n_expert_used();
+
+    const int32_t n_ctx = (int32_t) a->n_ctx_train();
+    const int32_t n_prefill = std::min(24, n_ctx / 2), n_dec = std::min(16, n_ctx - n_prefill);
+    std::vector<llama_token> toks(n_prefill + n_dec);
+    std::vector<llama_pos>   pos(toks.size());
+    uint32_t x = 12345;
+    for (size_t i = 0; i < toks.size(); ++i) {
+        x = x * 1664525u + 1013904223u;
+        toks[i] = (llama_token) ((x >> 8) % std::min<uint32_t>(a->n_vocab(), 200000u));
+        pos[i]  = (llama_pos) i;
+    }
+    auto same = [](const llama_shadow_output & p, const llama_shadow_output & q) {
+        return p.ids == q.ids && p.scores.size() == q.scores.size() && p.topk_logits.size() == q.topk_logits.size() &&
+               std::memcmp(p.scores.data(), q.scores.data(), p.scores.size() * sizeof(float)) == 0 &&
+               std::memcmp(p.topk_logits.data(), q.topk_logits.data(), p.topk_logits.size() * sizeof(float)) == 0;
+    };
+    llama_shadow_output oa, ob;
+    CHECK(a->eval(toks.data(), pos.data(), n_prefill, oa));
+    CHECK(b->eval(toks.data(), pos.data(), n_prefill, ob));
+    CHECK(same(oa, ob));
+
+    std::vector<int32_t> seen, snap_ids;
+    std::vector<float>   snap_sc, snap_lg;
+    const llama_shadow_chunk_callback cb = [&](const llama_shadow_output & so, int32_t v0, int32_t v1) {
+        seen.push_back(v1);
+        snap_ids.insert(snap_ids.end(), so.ids.begin() + (size_t) v0 * k, so.ids.begin() + (size_t) v1 * k);
+        snap_sc.insert(snap_sc.end(), so.scores.begin() + (size_t) v0 * k, so.scores.begin() + (size_t) v1 * k);
+        snap_lg.insert(snap_lg.end(), so.topk_logits.begin() + (size_t) v0 * k, so.topk_logits.begin() + (size_t) v1 * k);
+    };
+    for (int32_t i = n_prefill; i < n_prefill + n_dec; ++i) {
+        seen.clear(); snap_ids.clear(); snap_sc.clear(); snap_lg.clear();
+        CHECK(a->eval(&toks[i], &pos[i], 1, oa));
+        CHECK(b->eval(&toks[i], &pos[i], 1, ob, cb));
+        CHECK(same(oa, ob));
+        CHECK(seen == ends);
+        CHECK(snap_ids == oa.ids);
+        CHECK(std::memcmp(snap_sc.data(), oa.scores.data(), snap_sc.size() * sizeof(float)) == 0);
+        CHECK(std::memcmp(snap_lg.data(), oa.topk_logits.data(), snap_lg.size() * sizeof(float)) == 0);
+    }
+    // a multi-token eval on a chunked shadow ignores the callback and still matches
+    seen.clear();
+    a->clear_kv(); b->clear_kv();
+    CHECK(a->eval(toks.data(), pos.data(), n_prefill + n_dec, oa));
+    CHECK(b->eval(toks.data(), pos.data(), n_prefill + n_dec, ob, cb));
+    CHECK(seen.empty() && same(oa, ob));
+    std::printf("  chunked release (%s, %s, spec '%s', %zu chunks): %d decodes bit-identical to unchunked, chunks released in order\n",
+            model_path.c_str(), use_gpu ? "CUDA" : "CPU", spec.c_str(), ends.size(), n_dec);
+    return true;
+}
+
 void run_test(const char * name, bool ok) {
     if (ok) {
         std::printf("[PASS] %s\n", name);
@@ -825,6 +893,7 @@ int main(int argc, char ** argv) {
     std::string model_path;
     std::vector<std::string> calib_paths;
     std::vector<std::string> mct_paths;
+    std::vector<std::string> chunk_specs;
     bool cpu_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
@@ -833,6 +902,8 @@ int main(int argc, char ** argv) {
             calib_paths.push_back(argv[++i]);
         } else if (std::strcmp(argv[i], "--mct") == 0 && i + 1 < argc) {
             mct_paths.push_back(argv[++i]);
+        } else if (std::strcmp(argv[i], "--chunks") == 0 && i + 1 < argc) {
+            chunk_specs.push_back(argv[++i]);
         } else if (std::strcmp(argv[i], "--cpu") == 0) {
             cpu_only = true;
         }
@@ -861,6 +932,9 @@ int main(int argc, char ** argv) {
         run_test("shadow_e2e_live_pipeline", test_shadow_end_to_end_live_pipeline(model_path, !cpu_only));
         for (const auto & cp : calib_paths) {
             run_test("calib_shadow_topk_logits", test_calib_shadow(model_path, cp, !cpu_only));
+        }
+        for (const auto & cs : chunk_specs) {
+            run_test("chunked_release_parity",   test_chunked_release(model_path, cs, !cpu_only));
         }
     }
 

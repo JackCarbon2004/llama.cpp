@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -19,6 +20,14 @@ struct llama_shadow_params {
     ggml_type type_v            = GGML_TYPE_F32; // GGML_TYPE_COUNT = auto
     bool      keep_full_outputs = false; // copy full [T, V, E] logits and softmax probs
     bool      topk_logits       = false; // also return the router logits of the top-k experts (for logit calibration)
+    // Chunked route release: exclusive end visit of each chunk (increasing; n_visits is appended if missing). The graph
+    // then completes each chunk's outputs before later visits run, and a single-token eval with a chunk callback hands
+    // each chunk over as soon as it is computed. Empty: one chunk (the unchunked graph).
+    std::vector<int32_t> chunk_ends;
+    // Experimental: F32 copies of the small F16 weights made once instead of cast on every eval (593 fewer kernels per
+    // token). The conversion is exact, but on CUDA the outputs are NOT bit-identical to the original graph (op fusion
+    // differs), so it is off by default.
+    bool      lean_graph        = false;
 
     ggml_backend_sched_eval_callback cb_eval    = nullptr;
     void *                           cb_eval_ud = nullptr;
@@ -69,6 +78,18 @@ struct llama_shadow_calib {
     const char * score_name() const { return kind == score_kind::logit ? "logit" : "softmax"; }
 };
 
+// Host-side phases of the last eval, in microseconds (ggml_time_us), and how often the graph was (re)built.
+struct llama_shadow_eval_profile {
+    int64_t prep_us    = 0; // batch, KV slot, graph reuse check or rebuild, inputs: before the first kernel can run
+    int64_t compute_us = 0; // ggml_backend_sched_graph_compute (with chunked release: includes the chunk callbacks)
+    int64_t read_us    = 0; // final readback of the packed outputs
+    size_t  n_builds   = 0; // graph builds since creation (a reused graph is not rebuilt)
+};
+
+// Called during a single-token eval, once per chunk in visit order, as soon as visits [v_begin, v_end) are computed:
+// out.ids / out.scores (and out.topk_logits) of token 0 are final for those visits. Runs on the evaluating thread.
+using llama_shadow_chunk_callback = std::function<void(const llama_shadow_output & out, int32_t v_begin, int32_t v_end)>;
+
 class llama_shadow {
 public:
     LLAMA_API static std::unique_ptr<llama_shadow> create(
@@ -85,6 +106,14 @@ public:
             int32_t             n_tokens,
             llama_shadow_output & out);
 
+    // As eval; with chunk_ends set and n_tokens == 1, on_chunk is called as each chunk completes (bit-identical outputs).
+    LLAMA_API bool eval(
+            const llama_token * tokens,
+            const llama_pos   * pos,
+            int32_t             n_tokens,
+            llama_shadow_output & out,
+            const llama_shadow_chunk_callback & on_chunk);
+
     // Clear per-visit KV cache (e.g. between sequences or on decode discontinuity).
     LLAMA_API void clear_kv();
 
@@ -94,6 +123,15 @@ public:
     LLAMA_API uint32_t n_embd()        const;
     LLAMA_API uint32_t n_ctx_train()   const;
     LLAMA_API uint32_t n_vocab()       const;
+    LLAMA_API uint32_t core_start()    const; // first physical layer of the loop core
+    LLAMA_API uint32_t core_end()      const; // exclusive end of the loop core
+    LLAMA_API const std::vector<int32_t> & route_chunk_ends() const; // empty when unchunked
+    // Sets chunk ends as llama_shadow_params::chunk_ends does (empty or one chunk: unchunked); false if invalid.
+    LLAMA_API bool set_route_chunk_ends(const std::vector<int32_t> & ends);
+    // Chunk ends from a spec (LLAMA_SHADOW_CHUNKS): ""/"0"/"1"/"off" -> none; "pass" -> prelude, each loop pass, coda;
+    // "N" (N > 1) -> N near-equal chunks; "a,b,c" -> explicit exclusive ends. Throws std::runtime_error if malformed.
+    LLAMA_API std::vector<int32_t> chunk_ends_from_spec(const std::string & spec) const;
+    LLAMA_API llama_shadow_eval_profile last_eval_profile() const;
 
     LLAMA_API const std::vector<uint32_t> & schedule_target_slot() const;
     LLAMA_API const std::vector<uint32_t> & schedule_phys()        const;

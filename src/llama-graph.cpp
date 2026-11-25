@@ -1553,6 +1553,10 @@ void llm_graph_result::reset() {
     t_route_probs  = nullptr;
     t_route_ids    = nullptr;
     t_route_scores = nullptr;
+    t_route_chunk_done.clear();
+    t_route_chunk_logits.clear();
+    t_route_chunk_ids.clear();
+    t_route_chunk_scores.clear();
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);

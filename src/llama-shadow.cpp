@@ -15,8 +15,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <map>
+#include <mutex>
 #include <stdexcept>
+#include <thread>
 
 struct llama_shadow::impl {
     llama_shadow_params params;
@@ -57,6 +61,7 @@ struct llama_shadow::impl {
     size_t                  staging_bytes        = 0;
     bool                    staging_pinned       = false;
     std::vector<float>      logit_scratch;       // multi-token topk_logits readback
+    llama_shadow_eval_profile prof;
 
     impl(const std::string & gguf_path, const llama_shadow_params & p) : params(p) {
         llama_model_params mparams = llama_model_default_params();
@@ -76,6 +81,16 @@ struct llama_shadow::impl {
             throw std::runtime_error("llama_shadow: expected inkling2_shadow architecture, got " + got);
         }
         shadow_model = static_cast<const llama_model_inkling2_shadow *>(model_raw);
+
+        if (params.lean_graph) {
+            precast_small_f16();
+        }
+
+        if (!params.chunk_ends.empty() && !set_route_chunk_ends(params.chunk_ends)) {
+            llama_model_free(model_raw);
+            model_raw = nullptr;
+            throw std::runtime_error("llama_shadow: chunk ends must increase within (0, n_visits]");
+        }
 
         const auto & hparams = model_raw->hparams;
         const uint32_t n_ctx = params.n_ctx > 0
@@ -228,6 +243,11 @@ struct llama_shadow::impl {
                 vram_weights += sz;
             }
         }
+        for (const auto & b : precast_bufs) {
+            if (is_gpu_buft(ggml_backend_buffer_get_type(b.get()))) {
+                vram_weights += ggml_backend_buffer_get_size(b.get());
+            }
+        }
         for (const auto & [buft, sz] : memory->memory_breakdown()) {
             if (is_gpu_buft(buft)) {
                 vram_kv += sz;
@@ -241,11 +261,24 @@ struct llama_shadow::impl {
     }
 
     ~impl() {
+        if (rel_thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(rel_mtx);
+                rel_stop = true;
+            }
+            rel_cv.notify_all();
+            rel_thread.join();
+        }
         for (auto & b : backends) {
             if (b) {
                 ggml_backend_synchronize(b.get());
             }
         }
+        for (ggml_backend_event_t ev : chunk_events) {
+            ggml_backend_event_free(ev);
+        }
+        chunk_events.clear();
+        chunk_stage_buf.reset();
         gf_res.reset();
         sched.reset();
         memory.reset();
@@ -287,10 +320,260 @@ struct llama_shadow::impl {
         };
     }
 
-    bool eval(const llama_token * tokens, const llama_pos * pos, int32_t n_tokens, llama_shadow_output & out) {
+    bool setup_chunk_async() {
+        const auto & done = gf_res->get_route_chunk_done();
+        if (chunk_async_checked) {
+            return chunk_async_ok && chunk_events.size() >= done.size();
+        }
+        chunk_async_checked = true;
+        if (done.empty() || params.n_gpu_layers <= 0) {
+            return false;
+        }
+        chunk_backend = ggml_backend_sched_get_tensor_backend(sched.get(), done[0]);
+        ggml_backend_dev_t dev = chunk_backend ? ggml_backend_get_device(chunk_backend) : nullptr;
+        if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+            return false;
+        }
+        for (size_t c = 0; c < done.size(); ++c) {
+            ggml_backend_event_t ev = ggml_backend_event_new(dev);
+            if (!ev) {
+                return false;
+            }
+            chunk_events.push_back(ev);
+        }
+        const size_t n_vis = (size_t) shadow_model->n_visits();
+        const size_t k = model_raw->hparams.n_expert_used(), ne = model_raw->hparams.n_expert;
+        const size_t ids_b = GGML_PAD(n_vis * k * sizeof(int32_t), 64), scr_b = GGML_PAD(n_vis * k * sizeof(float), 64);
+        const size_t lgt_b = GGML_PAD(n_vis * ne * sizeof(float), 64);
+        ggml_backend_buffer_type_t host_buft = ggml_backend_dev_host_buffer_type(dev);
+        if (!host_buft) {
+            return false;
+        }
+        chunk_stage_buf.reset(ggml_backend_buft_alloc_buffer(host_buft, ids_b + scr_b + lgt_b));
+        if (!chunk_stage_buf) {
+            return false;
+        }
+        uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(chunk_stage_buf.get());
+        chunk_stage_ids    = (int32_t *) base;
+        chunk_stage_scores = (float *) (base + ids_b);
+        chunk_stage_logits = (float *) (base + ids_b + scr_b);
+        rel_thread = std::thread([this]() { releaser_loop(); });
+        chunk_async_ok = true;
+        return true;
+    }
+
+    // F32 copies of the F16 tensors the graph passes through as_f32 (norm weights and biases, residual and message
+    // queries, expert biases), in the same buffer type as each source; F16 -> F32 is exact, so outputs are unchanged.
+    std::vector<ggml_context_ptr>        precast_ctxs;
+    std::vector<ggml_backend_buffer_ptr> precast_bufs;
+
+    void precast_small_f16() {
+        auto * m = static_cast<llama_model_inkling2_shadow *>(model_raw);
+        std::vector<ggml_tensor *> src;
+        auto add = [&](ggml_tensor * t) {
+            if (t && t->type == GGML_TYPE_F16 && t->buffer && std::find(src.begin(), src.end(), t) == src.end()) {
+                src.push_back(t);
+            }
+        };
+        for (int il = 0; il < m->n_layer_phys(); ++il) {
+            const auto & l = m->layers[il];
+            add(l.attn_norm); add(l.attn_norm_b); add(l.ffn_norm); add(l.ffn_norm_b);
+            add(l.attn_res_query); add(l.ffn_res_query); add(l.ffn_up_exps_b); add(l.ffn_down_exps_b);
+        }
+        for (const auto & ll : m->loop_layers) {
+            add(ll.msg_query);
+        }
+        if (src.empty()) {
+            return;
+        }
+        std::map<ggml_backend_buffer_type_t, std::vector<ggml_tensor *>> by_buft;
+        for (ggml_tensor * t : src) {
+            by_buft[ggml_backend_buffer_get_type(t->buffer)].push_back(t);
+        }
+        std::vector<ggml_fp16_t> h;
+        std::vector<float>       f;
+        for (auto & [buft, ts] : by_buft) {
+            ggml_init_params ip = { ggml_tensor_overhead() * ts.size(), nullptr, /*no_alloc =*/ true };
+            ggml_context_ptr ctx(ggml_init(ip));
+            std::vector<std::pair<ggml_tensor *, ggml_tensor *>> pairs;
+            for (ggml_tensor * t : ts) {
+                ggml_tensor * c = ggml_new_tensor(ctx.get(), GGML_TYPE_F32, ggml_n_dims(t), t->ne);
+                ggml_format_name(c, "%s.f32", t->name);
+                pairs.emplace_back(t, c);
+            }
+            ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
+            if (!buf) {
+                LLAMA_LOG_WARN("llama_shadow: could not allocate F32 weight copies; casting in the graph\n");
+                m->f32_weights.clear();
+                return;
+            }
+            ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            for (auto & [t, c] : pairs) {
+                const int64_t n = ggml_nelements(t);
+                h.resize(n);
+                f.resize(n);
+                ggml_backend_tensor_get(t, h.data(), 0, n * sizeof(ggml_fp16_t));
+                ggml_fp16_to_fp32_row(h.data(), f.data(), n);
+                ggml_backend_tensor_set(c, f.data(), 0, n * sizeof(float));
+                m->f32_weights[t] = c;
+            }
+            precast_ctxs.push_back(std::move(ctx));
+            precast_bufs.push_back(std::move(buf));
+        }
+    }
+
+    bool set_route_chunk_ends(std::vector<int32_t> ends) {
+        const int32_t nv = shadow_model->n_visits();
+        if (!ends.empty() && ends.back() != nv) {
+            ends.push_back(nv);
+        }
+        for (size_t i = 0; i < ends.size(); ++i) {
+            if (ends[i] <= (i == 0 ? 0 : ends[i - 1]) || ends[i] > nv) {
+                return false;
+            }
+        }
+        if (ends.size() <= 1) {   // one chunk is the unchunked graph
+            ends.clear();
+        }
+        static_cast<llama_model_inkling2_shadow *>(model_raw)->route_chunk_ends = ends;
+        gf_active = false;        // rebuild the graph with the new outputs
+        return true;
+    }
+
+    // Scheduler eval callback for chunked release: asks for each chunk's completing node, in order, reads that chunk's
+    // outputs for token 0 and hands them to the chunk callback; forwards everything else to the user callback.
+    struct chunk_release {
+        impl *                              self   = nullptr;
+        llama_shadow_output *               out    = nullptr;
+        const llama_shadow_chunk_callback * cb     = nullptr;
+        size_t                              next   = 0;
+        bool                                active = false;
+        bool                                async  = false; // queue copies + events, release after the step is queued
+        std::vector<float>                  lgt;
+    } chunk_rel;
+
+    // Asynchronous chunk release: one event per chunk on the chunk outputs' backend and a pinned staging area holding
+    // every visit's IDs, scores and full logits. Set up on the first chunked eval; unavailable (e.g. CPU): blocking.
+    bool                              chunk_async_checked = false;
+    bool                              chunk_async_ok      = false;
+    ggml_backend_t                    chunk_backend       = nullptr;
+    std::vector<ggml_backend_event_t> chunk_events;
+    ggml_backend_buffer_ptr           chunk_stage_buf;
+    int32_t *                         chunk_stage_ids     = nullptr;
+    float *                           chunk_stage_scores  = nullptr;
+    float *                           chunk_stage_logits  = nullptr;
+
+    // Releaser thread: waits on each chunk's event as soon as the eval thread has recorded it (while later segments are
+    // still being queued), copies that chunk from staging into the output and calls the chunk callback.
+    std::thread             rel_thread;
+    std::mutex              rel_mtx;
+    std::condition_variable rel_cv;
+    size_t                  rel_total    = 0;     // chunks to release in the current eval (0: idle)
+    size_t                  rel_recorded = 0;     // chunks whose event the eval thread has recorded
+    size_t                  rel_released = 0;
+    bool                    rel_abort    = false; // compute failed: release nothing more
+    bool                    rel_stop     = false;
+    llama_shadow_output *               rel_out = nullptr;
+    const llama_shadow_chunk_callback * rel_cb  = nullptr;
+
+    void releaser_loop() {
+        std::unique_lock<std::mutex> lk(rel_mtx);
+        while (true) {
+            rel_cv.wait(lk, [&]() {
+                return rel_stop || (rel_released < rel_total && (rel_abort || rel_recorded > rel_released));
+            });
+            if (rel_stop) {
+                return;
+            }
+            if (rel_abort) {
+                rel_released = rel_total;
+                rel_cv.notify_all();
+                continue;
+            }
+            const size_t c = rel_released;
+            lk.unlock();
+            release_chunk(c);
+            lk.lock();
+            rel_released = c + 1;
+            rel_cv.notify_all();
+        }
+    }
+
+    void release_chunk(size_t c) {
+        ggml_backend_event_synchronize(chunk_events[c]);
+        llama_shadow_output & out = *rel_out;
+        const auto & ends = shadow_model->route_chunk_ends;
+        const int32_t k = out.n_expert_used, ne = out.n_expert;
+        const int32_t v0 = c == 0 ? 0 : ends[c - 1], v1 = ends[c];
+        const size_t b = (size_t) v0 * k, n = (size_t) (v1 - v0) * k;
+        std::memcpy(out.ids.data()    + b, chunk_stage_ids    + b, n * sizeof(int32_t));
+        std::memcpy(out.scores.data() + b, chunk_stage_scores + b, n * sizeof(float));
+        if (params.topk_logits) {
+            for (size_t i = 0; i < n; ++i) {
+                const int32_t e = out.ids[b + i];
+                const size_t  r = (b + i) / k;   // visit
+                out.topk_logits[b + i] = (e >= 0 && e < ne) ? chunk_stage_logits[r * ne + e] : -INFINITY;
+            }
+        }
+        (*rel_cb)(out, v0, v1);
+    }
+
+    static bool chunk_eval_cb(ggml_tensor * t, bool ask, void * ud) {
+        auto * self = (impl *) ud;
+        auto & cr   = self->chunk_rel;
+        const auto & done = self->gf_res->get_route_chunk_done();
+        const bool is_chunk = cr.active && cr.next < done.size() && t == done[cr.next];
+        const bool user = self->cparams.cb_eval && self->cparams.cb_eval(t, true, self->cparams.cb_eval_user_data);
+        if (ask) {
+            return is_chunk || user;
+        }
+        if (is_chunk) {
+            const size_t c = cr.next++;
+            const auto & ends = self->shadow_model->route_chunk_ends;
+            const int32_t v0 = c == 0 ? 0 : ends[c - 1];
+            const int32_t v1 = ends[c];
+            const int32_t nv = v1 - v0;
+            llama_shadow_output & out = *cr.out;
+            const int32_t k = out.n_expert_used, ne = out.n_expert;
+            if (cr.async) {   // queue the reads behind the chunk's kernels; the step continues without a host sync
+                ggml_backend_t be = self->chunk_backend;
+                ggml_backend_tensor_get_async(be, self->gf_res->get_route_chunk_ids()[c],    self->chunk_stage_ids    + (size_t) v0 * k, 0, (size_t) nv * k * sizeof(int32_t));
+                ggml_backend_tensor_get_async(be, self->gf_res->get_route_chunk_scores()[c], self->chunk_stage_scores + (size_t) v0 * k, 0, (size_t) nv * k * sizeof(float));
+                if (self->params.topk_logits) {
+                    ggml_backend_tensor_get_async(be, self->gf_res->get_route_chunk_logits()[c], self->chunk_stage_logits + (size_t) v0 * ne, 0, (size_t) nv * ne * sizeof(float));
+                }
+                ggml_backend_event_record(self->chunk_events[c], be);
+                {
+                    std::lock_guard<std::mutex> lk(self->rel_mtx);
+                    self->rel_recorded = c + 1;
+                }
+                self->rel_cv.notify_all();
+                return true;
+            }
+            ggml_backend_tensor_get(self->gf_res->get_route_chunk_ids()[c],    out.ids.data()    + (size_t) v0 * k, 0, (size_t) nv * k * sizeof(int32_t));
+            ggml_backend_tensor_get(self->gf_res->get_route_chunk_scores()[c], out.scores.data() + (size_t) v0 * k, 0, (size_t) nv * k * sizeof(float));
+            if (self->params.topk_logits) {
+                cr.lgt.resize((size_t) nv * ne);
+                ggml_backend_tensor_get(self->gf_res->get_route_chunk_logits()[c], cr.lgt.data(), 0, cr.lgt.size() * sizeof(float));
+                for (int32_t r = 0; r < nv; ++r) {
+                    for (int32_t j = 0; j < k; ++j) {
+                        const int32_t e = out.ids[(size_t) (v0 + r) * k + j];
+                        out.topk_logits[(size_t) (v0 + r) * k + j] = (e >= 0 && e < ne) ? cr.lgt[(size_t) r * ne + e] : -INFINITY;
+                    }
+                }
+            }
+            (*cr.cb)(out, v0, v1);
+        }
+        return user ? self->cparams.cb_eval(t, false, self->cparams.cb_eval_user_data) : true;
+    }
+
+    bool eval(const llama_token * tokens, const llama_pos * pos, int32_t n_tokens, llama_shadow_output & out,
+              const llama_shadow_chunk_callback * on_chunk = nullptr) {
         if (n_tokens <= 0 || tokens == nullptr || pos == nullptr) {
             return false;
         }
+        const int64_t t_start = ggml_time_us();
+        prof.prep_us = prof.compute_us = prof.read_us = 0;
         const uint32_t n_vocab = shadow_model->n_vocab;
         const uint32_t n_ctx   = cparams.n_ctx;
         for (int32_t i = 0; i < n_tokens; ++i) {
@@ -362,6 +645,7 @@ struct llama_shadow::impl {
         }
 
         int32_t tok_off = 0;
+        int64_t t_read_end = t_start;
         do {
             const auto & ubatch = mctx->get_ubatch();
             if (!mctx->apply()) {
@@ -376,27 +660,100 @@ struct llama_shadow::impl {
                 ggml_backend_sched_reset(sched.get());
                 ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
+                prof.n_builds++;
                 ggml_cgraph * gf = model_raw->build_graph(gparams);
                 if (!gf || !ggml_backend_sched_alloc_graph(sched.get(), gf)) {
                     LLAMA_LOG_ERROR("%s: failed to build or allocate shadow graph\n", __func__);
                     return false;
+                }
+                if (const char * st = getenv("LLAMA_SHADOW_GRAPH_STATS"); st && *st && *st != '0') {
+                    // op histogram of the built graph (views and no-ops counted apart), for kernel-count work
+                    std::map<std::string, int> ops;
+                    int n_compute = 0;
+                    for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                        ggml_tensor * t = ggml_graph_node(gf, i);
+                        const bool view = t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_PERMUTE ||
+                                          t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_NONE;
+                        n_compute += !view;
+                        ops[std::string(ggml_op_desc(t)) + (t->op == GGML_OP_CPY && t->src[0] && t->src[0]->type != t->type ? "(cast)" : "")]++;
+                    }
+                    std::string s;
+                    for (const auto & [op, n] : ops) {
+                        s += " " + op + "=" + std::to_string(n);
+                    }
+                    LLAMA_LOG_INFO("llama_shadow: graph n_tokens=%u nodes=%d compute=%d:%s\n", ubatch.n_tokens,
+                            ggml_graph_n_nodes(gf), n_compute, s.c_str());
                 }
                 gf_active = true;
             }
 
             gf_res->set_inputs(&ubatch);
 
-            const ggml_status status = ggml_backend_sched_graph_compute(sched.get(), gf_res->get_gf());
+            // chunked release only for a single-token eval; otherwise the scheduler runs as before
+            chunk_rel = {};
+            chunk_rel.active = on_chunk != nullptr && *on_chunk && n_tokens == 1 && ubatch.n_tokens == 1 &&
+                               !gf_res->get_route_chunk_done().empty();
+            if (chunk_rel.active) {
+                chunk_rel.self  = this;
+                chunk_rel.out   = &out;
+                chunk_rel.cb    = on_chunk;
+                chunk_rel.async = cparams.cb_eval == nullptr && setup_chunk_async();
+                ggml_backend_sched_set_eval_callback(sched.get(), chunk_eval_cb, this);
+                ggml_backend_sched_set_eval_callback_nosync(sched.get(), chunk_rel.async);
+            } else {
+                ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+                ggml_backend_sched_set_eval_callback_nosync(sched.get(), false);
+            }
+
+            const int64_t t_compute = ggml_time_us();
+            prof.prep_us += t_compute - (tok_off == 0 ? t_start : t_read_end);
+            ggml_status status = GGML_STATUS_SUCCESS;
+            if (chunk_rel.active && chunk_rel.async) {
+                // queue the whole step; the releaser thread hands each chunk over as soon as its event completes
+                {
+                    std::lock_guard<std::mutex> lk(rel_mtx);
+                    rel_total    = gf_res->get_route_chunk_done().size();
+                    rel_recorded = rel_released = 0;
+                    rel_abort    = false;
+                    rel_out      = &out;
+                    rel_cb       = on_chunk;
+                }
+                status = ggml_backend_sched_graph_compute_async(sched.get(), gf_res->get_gf());
+                {
+                    std::unique_lock<std::mutex> lk(rel_mtx);
+                    if (status != GGML_STATUS_SUCCESS || rel_recorded < rel_total) {
+                        rel_abort = true;
+                        rel_cv.notify_all();
+                    }
+                    rel_cv.wait(lk, [&]() { return rel_released >= rel_total; });
+                    rel_total = 0;
+                }
+                ggml_backend_sched_synchronize(sched.get());
+            } else {
+                status = ggml_backend_sched_graph_compute(sched.get(), gf_res->get_gf());
+            }
+            const int64_t t_computed = ggml_time_us();
+            prof.compute_us += t_computed - t_compute;
+            const bool all_chunks = !chunk_rel.active || chunk_rel.next == gf_res->get_route_chunk_done().size();
+            chunk_rel.active = false;
+            if (!all_chunks) {
+                LLAMA_LOG_ERROR("%s: chunked release saw %zu of %zu chunks\n", __func__, chunk_rel.next,
+                        gf_res->get_route_chunk_done().size());
+                return false;
+            }
             if (status != GGML_STATUS_SUCCESS) {
                 LLAMA_LOG_ERROR("%s: shadow graph compute failed (status=%d)\n", __func__, (int) status);
                 return false;
             }
 
             const int32_t nt = (int32_t) ubatch.n_tokens;
+            const bool released_all = chunk_rel.async && all_chunks && !params.keep_full_outputs;
             const size_t n_k = (size_t) nt * n_vis * n_used;
             const size_t n_e = (size_t) nt * n_vis * n_exp;
 
-            if (nt == 1 && staging_ptr != nullptr) {
+            if (released_all) {
+                // every visit's IDs, scores and top-k logits came through its chunk's staging copy
+            } else if (nt == 1 && staging_ptr != nullptr) {
                 const size_t ids_b = GGML_PAD(n_k * sizeof(int32_t), 64);
                 int32_t * ids_stage = (int32_t *) staging_ptr;
                 float   * scr_stage = (float *)   ((uint8_t *) staging_ptr + ids_b);
@@ -412,7 +769,7 @@ struct llama_shadow::impl {
                 ggml_backend_tensor_get(gf_res->get_route_logits(), out.logits.data() + (size_t) tok_off * n_vis * n_exp, 0, n_e * sizeof(float));
                 ggml_backend_tensor_get(gf_res->get_route_probs(),  out.probs.data()  + (size_t) tok_off * n_vis * n_exp, 0, n_e * sizeof(float));
             }
-            if (params.topk_logits) {
+            if (params.topk_logits && !released_all) {
                 // gather the router logits of the top-k IDs; route_logits is [E, V, T], so row (t, v) is contiguous
                 const float * lgt = nullptr;
                 if (params.keep_full_outputs) {
@@ -437,6 +794,8 @@ struct llama_shadow::impl {
                 }
             }
             tok_off += nt;
+            t_read_end = ggml_time_us();
+            prof.read_us += t_read_end - t_computed;
         } while (mctx->next());
 
         return tok_off == n_tokens;
@@ -460,6 +819,65 @@ std::unique_ptr<llama_shadow> llama_shadow::create(const std::string & gguf_path
 bool llama_shadow::eval(const llama_token * tokens, const llama_pos * pos, int32_t n_tokens, llama_shadow_output & out) {
     return pimpl->eval(tokens, pos, n_tokens, out);
 }
+
+bool llama_shadow::eval(const llama_token * tokens, const llama_pos * pos, int32_t n_tokens, llama_shadow_output & out,
+        const llama_shadow_chunk_callback & on_chunk) {
+    return pimpl->eval(tokens, pos, n_tokens, out, &on_chunk);
+}
+
+bool llama_shadow::set_route_chunk_ends(const std::vector<int32_t> & ends) { return pimpl->set_route_chunk_ends(ends); }
+
+std::vector<int32_t> llama_shadow::chunk_ends_from_spec(const std::string & s) const {
+    std::vector<int32_t> ends;
+    const int32_t nv = n_visits();
+    if (s.empty() || s == "0" || s == "1" || s == "off") {
+        return ends;
+    }
+    if (s == "pass") {
+        const auto & phys = schedule_phys();
+        for (int32_t v = 1; v < nv; ++v) {
+            if (phys[v] == core_start() || phys[v] == core_end()) {
+                ends.push_back(v);
+            }
+        }
+        ends.push_back(nv);
+        return ends;
+    }
+    auto to_int = [&](const std::string & x) {
+        char * endp = nullptr;
+        const long n = std::strtol(x.c_str(), &endp, 10);
+        if (x.empty() || *endp != '\0') {
+            throw std::runtime_error("bad chunk spec '" + s + "': expected off, pass, a chunk count or a list of chunk ends");
+        }
+        return (int32_t) n;
+    };
+    if (s.find(',') == std::string::npos) {
+        const int32_t n = to_int(s);
+        if (n <= 1) {
+            throw std::runtime_error("bad chunk spec '" + s + "'");
+        }
+        for (int32_t i = 1; i <= n; ++i) {
+            const int32_t e = (int32_t) (((int64_t) i * nv + n / 2) / n);
+            if (e > 0 && (ends.empty() || e > ends.back())) {
+                ends.push_back(e);
+            }
+        }
+        return ends;
+    }
+    size_t p = 0;
+    while (p <= s.size()) {
+        const size_t q = std::min(s.find(',', p), s.size());
+        ends.push_back(to_int(s.substr(p, q - p)));
+        p = q + 1;
+    }
+    return ends;
+}
+
+llama_shadow_eval_profile llama_shadow::last_eval_profile() const { return pimpl->prof; }
+
+uint32_t llama_shadow::core_start() const { return pimpl->shadow_model->core_start; }
+uint32_t llama_shadow::core_end()   const { return pimpl->shadow_model->core_end; }
+const std::vector<int32_t> & llama_shadow::route_chunk_ends() const { return pimpl->shadow_model->route_chunk_ends; }
 
 void llama_shadow::clear_kv() { pimpl->clear_kv(); }
 

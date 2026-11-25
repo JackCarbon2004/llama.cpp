@@ -72,6 +72,9 @@ struct llama_moe_hint_queue_stats {
     size_t  need_matched_count    = 0;
     std::vector<size_t> lead_sum_by_visit;
     std::vector<size_t> lead_count_by_visit;
+    std::vector<size_t>  missed_deadline_by_visit;     // destinations reached with no issued hint, by visit
+    std::vector<int64_t> submit_to_need_us_by_visit;   // sum over destinations that had a hint, by visit
+    std::vector<size_t>  need_matched_by_visit;
 };
 
 // Thread-safe bounded nonblocking producer inbox + single-scheduler-thread sparse destination timeline.

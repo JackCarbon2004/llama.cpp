@@ -2616,6 +2616,15 @@ struct llama_model_inkling2_shadow : public llama_model_base {
     // indexed by physical layer - core_start
     std::vector<llama_model_inkling2::loop_layer> loop_layers;
 
+    // Chunked route outputs (set by llama_shadow before the first graph is built): exclusive end visit of each chunk,
+    // increasing, last = n_visits. Each chunk's logits, IDs, softmax and top-k scores are built and expanded right
+    // after its visits, so a scheduler eval callback can read them before later visits run. Empty: one chunk.
+    std::vector<int32_t> route_chunk_ends;
+
+    // F32 copies of small F16 weights (norms, residual queries, expert biases) made once by llama_shadow
+    // (llama_shadow_params::lean_graph), so the graph does not cast them on every eval. Empty: cast in the graph.
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> f32_weights;
+
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
     };

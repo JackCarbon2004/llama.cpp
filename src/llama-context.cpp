@@ -51,6 +51,14 @@ struct llama_context::shadow_controller {
     // Optional per-visit calibration map (LLAMA_SHADOW_CALIB): hint scores become P(expert selected) before the gate
     std::unique_ptr<llama_shadow_calib> calib;
 
+    // Chunked hint release (LLAMA_SHADOW_CHUNKS): a single-token eval submits each chunk's hints as soon as that chunk
+    // of the visit schedule is computed, instead of all visits after the whole step. Telemetry per chunk: time from
+    // eval start to release (worker thread).
+    std::vector<int32_t> chunk_ends;
+    std::vector<int64_t> chunk_release_us_sum;
+    std::vector<size_t>  chunk_release_n;
+
+
     bool   sync_mode     = false;
     bool   discard_hints = false;
     int    max_behind    = 8;
@@ -177,6 +185,14 @@ struct llama_context::shadow_controller {
                         ctrl->calib->n_visits(), sh->n_visits()));
             }
 
+            const char * chunks_env = getenv("LLAMA_SHADOW_CHUNKS");
+            if (!sh->set_route_chunk_ends(sh->chunk_ends_from_spec(chunks_env ? chunks_env : ""))) {
+                throw std::runtime_error("LLAMA_SHADOW_CHUNKS: chunk ends must increase within (0, n_visits]");
+            }
+            ctrl->chunk_ends = sh->route_chunk_ends();
+            ctrl->chunk_release_us_sum.assign(ctrl->chunk_ends.size(), 0);
+            ctrl->chunk_release_n.assign(ctrl->chunk_ends.size(), 0);
+
             // Validate target/shadow contract before activating live hints
             const auto & thp = target_model.hparams;
             // The shadow's embedding may be padded past the tokenizer (Inkling: 201024 rows vs 200058 tokens);
@@ -264,6 +280,15 @@ struct llama_context::shadow_controller {
                         ctrl->calib->n_visits(), ctrl->calib->probe_visit.size(), ctrl->calib->source.c_str());
             } else {
                 LLAMA_LOG_INFO("llama_shadow: calibration = none; gate thresholds the raw top-k softmax\n");
+            }
+            if (!ctrl->chunk_ends.empty()) {
+                std::string ends;
+                for (int32_t e : ctrl->chunk_ends) {
+                    ends += (ends.empty() ? "" : ",") + std::to_string(e);
+                }
+                LLAMA_LOG_INFO("llama_shadow: chunked release = %zu chunks, ends = %s\n", ctrl->chunk_ends.size(), ends.c_str());
+            } else {
+                LLAMA_LOG_INFO("llama_shadow: chunked release = off\n");
             }
 
             if (!ctrl->sync_mode) {
@@ -529,27 +554,23 @@ struct llama_context::shadow_controller {
         if (j.epoch != active_epoch.load(std::memory_order_acquire)) {
             return;
         }
-        const int64_t t0 = ggml_time_us();
-        const bool ok = shadow->eval(j.tokens.data(), j.pos.data(), (int32_t) j.tokens.size(), scratch_out);
-        const int64_t dt = ggml_time_us() - t0;
-        if (!ok) {
-            worker_failed.store(true, std::memory_order_release);
-            return;
-        }
-
         size_t n_sub = 0;
         size_t n_acc = 0;
-        if (j.submit_hints && cache && j.epoch == active_epoch.load(std::memory_order_acquire)) {
-            const int32_t n_tok  = scratch_out.n_tokens;
-            const int32_t n_vis  = scratch_out.n_visits;
-            const int32_t n_used = scratch_out.n_expert_used;
+        bool   hint_fail = false;
+        // hints of token t, visits [v0, v1), from the eval output as it stands
+        auto submit_range = [&](const llama_shadow_output & so, int32_t t_begin, int32_t t_end, int32_t v0, int32_t v1) {
+            if (!(j.submit_hints && cache && j.epoch == active_epoch.load(std::memory_order_acquire))) {
+                return;
+            }
+            const int32_t n_vis  = so.n_visits;
+            const int32_t n_used = so.n_expert_used;
             const auto & sched   = shadow->schedule_target_slot();
             const int64_t sub_us = ggml_time_us();
 
             std::vector<llama_moe_hint> batch;
-            batch.reserve((size_t) n_tok * n_vis);
-            for (int32_t t = 0; t < n_tok; ++t) {
-                for (int32_t v = 0; v < n_vis; ++v) {
+            batch.reserve((size_t) (t_end - t_begin) * (v1 - v0));
+            for (int32_t t = t_begin; t < t_end; ++t) {
+                for (int32_t v = v0; v < v1; ++v) {
                     const size_t base = ((size_t) t * n_vis + v) * n_used;
                     llama_moe_hint h;
                     h.epoch       = j.epoch;
@@ -558,21 +579,58 @@ struct llama_context::shadow_controller {
                     h.target_slot = (int32_t) sched[v];
                     h.generation  = j.generation;
                     h.submit_us   = sub_us;
-                    h.ids.assign(scratch_out.ids.data() + base, scratch_out.ids.data() + base + n_used);
+                    h.ids.assign(so.ids.data() + base, so.ids.data() + base + n_used);
                     if (calib) {
                         // per-visit monotone map, so the descending priority order of the IDs is kept
-                        if (!calib->hint_scores(scratch_out, t, v, h.scores)) {
-                            worker_failed.store(true, std::memory_order_release);
+                        if (!calib->hint_scores(so, t, v, h.scores)) {
+                            hint_fail = true;
                             return;
                         }
                     } else {
-                        h.scores.assign(scratch_out.scores.data() + base, scratch_out.scores.data() + base + n_used);
+                        h.scores.assign(so.scores.data() + base, so.scores.data() + base + n_used);
                     }
                     batch.push_back(std::move(h));
                 }
             }
-            n_sub = batch.size();
-            n_acc = cache->submit_hints(std::move(batch));
+            n_sub += batch.size();
+            n_acc += cache->submit_hints(std::move(batch));
+        };
+
+        const int64_t t0 = ggml_time_us();
+        int32_t released = 0;   // visits of token 0 already submitted by chunks
+        bool ok = false;
+        if (!chunk_ends.empty() && j.submit_hints && j.tokens.size() == 1) {
+            const llama_shadow_chunk_callback on_chunk = [&](const llama_shadow_output & so, int32_t v0, int32_t v1) {
+                submit_range(so, 0, 1, v0, v1);
+                released = v1;
+                const int64_t rel = ggml_time_us() - t0;
+                for (size_t c = 0; c < chunk_ends.size(); ++c) {
+                    if (chunk_ends[c] == v1) {
+                        std::lock_guard<std::mutex> lock(mtx);
+                        chunk_release_us_sum[c] += rel;
+                        chunk_release_n[c]++;
+                    }
+                }
+            };
+            ok = shadow->eval(j.tokens.data(), j.pos.data(), 1, scratch_out, on_chunk);
+        } else {
+            ok = shadow->eval(j.tokens.data(), j.pos.data(), (int32_t) j.tokens.size(), scratch_out);
+        }
+        const int64_t dt = ggml_time_us() - t0;
+        if (!ok) {
+            worker_failed.store(true, std::memory_order_release);
+            return;
+        }
+        if (released < scratch_out.n_visits) {
+            if (released > 0) {
+                submit_range(scratch_out, 0, 1, released, scratch_out.n_visits);
+            } else {
+                submit_range(scratch_out, 0, scratch_out.n_tokens, 0, scratch_out.n_visits);
+            }
+        }
+        if (hint_fail) {
+            worker_failed.store(true, std::memory_order_release);
+            return;
         }
 
         std::lock_guard<std::mutex> lock(mtx);
@@ -645,6 +703,19 @@ struct llama_context::shadow_controller {
                 ev_us / 1000.0, ev_tok, ev_ms_per_tok,
                 hook_overhead_us / 1000.0, hook_calls, hook_ms_per_call,
                 h_sub, h_acc, b_drop, resets);
+        if (!chunk_ends.empty()) {
+            std::string rel;
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                for (size_t c = 0; c < chunk_ends.size(); ++c) {
+                    char buf[48];
+                    snprintf(buf, sizeof(buf), "%s%d:%.3f", c ? "," : "", chunk_ends[c],
+                            chunk_release_n[c] ? chunk_release_us_sum[c] / 1000.0 / chunk_release_n[c] : -1.0);
+                    rel += buf;
+                }
+            }
+            LLAMA_LOG_INFO("llama_shadow: chunk_release_ms_after_eval_start (end_visit:ms) = %s\n", rel.c_str());
+        }
     }
 };
 
