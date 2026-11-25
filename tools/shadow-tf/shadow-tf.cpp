@@ -241,6 +241,13 @@ int main(int argc, char ** argv) {
             (double) correct / (results.size() * n_new), run_hash, wall_s);
 
     if (!out_path.empty()) {
+        std::string wpath;   // JSON string: escape backslashes and quotes (Windows paths)
+        for (char c : windows_path) {
+            if (c == '\\' || c == '"') {
+                wpath += '\\';
+            }
+            wpath += c;
+        }
         FILE * f = fopen(out_path.c_str(), "w");
         if (!f) {
             fprintf(stderr, "cannot write %s\n", out_path.c_str());
@@ -249,7 +256,7 @@ int main(int argc, char ** argv) {
         fprintf(f, "{\"prompt\": %d, \"new\": %d, \"warmup\": %d, \"windows\": \"%s\", \"mean_ms\": %.4f, "
                    "\"median_ms\": %.4f, \"tok_s\": %.4f, \"top1\": %.6f, \"logits_hash\": \"%016" PRIx64 "\", "
                    "\"wall_s\": %.2f, \"rows\": [\n",
-                prompt, n_new, warmup, windows_path.c_str(), mean, median, mean > 0 ? 1000.0 / mean : 0.0,
+                prompt, n_new, warmup, wpath.c_str(), mean, median, mean > 0 ? 1000.0 / mean : 0.0,
                 (double) correct / (results.size() * n_new), run_hash, wall_s);
         for (size_t i = 0; i < results.size(); ++i) {
             const auto & res = results[i];
