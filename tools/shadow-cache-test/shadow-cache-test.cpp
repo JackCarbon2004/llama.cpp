@@ -878,6 +878,55 @@ bool test_chunked_release(const std::string & model_path, const std::string & sp
     return true;
 }
 
+// Prelude token table (LLAMA_SHADOW_TABLE)
+bool test_table_union_rule() {
+    std::vector<int32_t> ids;
+    std::vector<float>   sc;
+    const int32_t a_ids[] = { 5, 9, 2 };
+    const float   a_sc[]  = { 0.9f, 0.6f, 0.4f };
+    const int32_t b_ids[] = { 9, 7, 2, 11 };
+    const float   b_sc[]  = { 0.8f, 0.6f, 0.3f, 0.1f };
+    llama_shadow_table::merge_union(a_ids, a_sc, 3, b_ids, b_sc, 4, 8, ids, sc);
+    // larger score per expert, descending, ties to the lower ID
+    CHECK(ids == (std::vector<int32_t>{ 5, 9, 7, 2, 11 }));
+    CHECK(sc  == (std::vector<float>{ 0.9f, 0.8f, 0.6f, 0.4f, 0.1f }));
+    llama_shadow_table::merge_union(a_ids, a_sc, 3, b_ids, b_sc, 4, 3, ids, sc);
+    CHECK(ids == (std::vector<int32_t>{ 5, 9, 7 }));
+    llama_shadow_table::merge_union(nullptr, nullptr, 0, b_ids, b_sc, 4, 8, ids, sc);
+    CHECK(ids == (std::vector<int32_t>{ 9, 7, 2, 11 }));
+    const int32_t c_ids[] = { 3, 1 };
+    const float   c_sc[]  = { 0.5f, 0.5f };
+    llama_shadow_table::merge_union(c_ids, c_sc, 2, nullptr, nullptr, 0, 8, ids, sc);
+    CHECK(ids == (std::vector<int32_t>{ 1, 3 }));
+    return true;
+}
+
+// A sidecar written by llamacpp/convert_table.py: loading re-checks its probes; rows are descending and in range.
+bool test_table_sidecar(const std::string & path) {
+    std::unique_ptr<llama_shadow_table> t;
+    try {
+        t = llama_shadow_table::load(path);
+    } catch (const std::exception & err) {
+        std::fprintf(stderr, "  table load failed: %s\n", err.what());
+        CHECK(false);
+    }
+    CHECK(t->n_passes > 0 && t->k > 0 && !t->token_ids.empty());
+    const uint8_t * ri = nullptr;
+    const float   * rs = nullptr;
+    CHECK(t->lookup(t->token_ids[0], 0, &ri, &rs));
+    CHECK(!t->lookup(-1, 0, &ri, &rs));                      // unseen -> global fallback
+    CHECK(ri == t->global_ids.data() && rs == t->global_scores.data());
+    for (int32_t p = 0; p < t->n_passes; ++p) {
+        t->lookup(t->token_ids.back(), p, &ri, &rs);
+        for (int32_t j = 0; j < t->k; ++j) {
+            CHECK(ri[j] < 128 && rs[j] >= 0.0f && rs[j] <= 1.0f && (j == 0 || rs[j] <= rs[j - 1]));
+        }
+    }
+    std::printf("  table %s: %zu token ids x %d passes x top-%d, %s scores, probes ok\n", path.c_str(),
+            t->token_ids.size(), t->n_passes, t->k, t->calibrated ? "calibrated" : "raw");
+    return true;
+}
+
 void run_test(const char * name, bool ok) {
     if (ok) {
         std::printf("[PASS] %s\n", name);
@@ -894,6 +943,7 @@ int main(int argc, char ** argv) {
     std::vector<std::string> calib_paths;
     std::vector<std::string> mct_paths;
     std::vector<std::string> chunk_specs;
+    std::vector<std::string> table_paths;
     bool cpu_only = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i + 1 < argc) {
@@ -904,6 +954,8 @@ int main(int argc, char ** argv) {
             mct_paths.push_back(argv[++i]);
         } else if (std::strcmp(argv[i], "--chunks") == 0 && i + 1 < argc) {
             chunk_specs.push_back(argv[++i]);
+        } else if (std::strcmp(argv[i], "--table") == 0 && i + 1 < argc) {
+            table_paths.push_back(argv[++i]);
         } else if (std::strcmp(argv[i], "--cpu") == 0) {
             cpu_only = true;
         }
@@ -921,6 +973,10 @@ int main(int argc, char ** argv) {
     run_test("concurrent_producer_consumer",   test_concurrent_producer_consumer());
     run_test("calib_synthetic_map",            test_calib_synthetic());
     run_test("mct1_gated_record_sizes",        test_mct1_gated_record_sizes());
+    run_test("table_union_rule",               test_table_union_rule());
+    for (const auto & tp : table_paths) {
+        run_test("table_sidecar_probes",       test_table_sidecar(tp));
+    }
     for (const auto & mp : mct_paths) {
         run_test("mct1_file_records",          test_mct1_file(mp));
     }

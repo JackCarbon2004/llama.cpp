@@ -78,6 +78,35 @@ struct llama_shadow_calib {
     const char * score_name() const { return kind == score_kind::logit ? "logit" : "softmax"; }
 };
 
+// Prelude token table (llamacpp/convert_table.py sidecar GGUF, LLAMA_SHADOW_TABLE): for each token id and prelude pass,
+// the top-k experts the target picked most often for that token at that pass, with calibrated P(selected) scores; a
+// global per-pass top-k for unseen ids. Ready the moment a token is sampled, before the shadow runs.
+struct llama_shadow_table {
+    int32_t n_passes = 0;
+    int32_t k        = 0;
+    bool    calibrated = false;
+    std::string path;
+    std::string source;
+
+    std::vector<int32_t> token_ids;     // [K] increasing
+    std::vector<uint8_t> ids;           // [K, n_passes, k] descending score
+    std::vector<float>   scores;        // [K, n_passes, k]
+    std::vector<uint8_t> global_ids;    // [n_passes, k]
+    std::vector<float>   global_scores; // [n_passes, k]
+
+    // Loads, validates and checks the stored probes; throws std::runtime_error on any mismatch.
+    LLAMA_API static std::unique_ptr<llama_shadow_table> load(const std::string & path);
+
+    // Row for (token, pass): pointers to k IDs and k scores; returns false when the global fallback is used.
+    LLAMA_API bool lookup(llama_token token, int32_t pass, const uint8_t ** row_ids, const float ** row_scores) const;
+
+    // Union of two hint lists (table and shadow), each expert at the larger of its two scores, best `cap` by score,
+    // ties to the lower ID (as llamacpp/convert_table.py merge_union).
+    LLAMA_API static void merge_union(const int32_t * ids_a, const float * sc_a, int32_t n_a,
+                                      const int32_t * ids_b, const float * sc_b, int32_t n_b, int32_t cap,
+                                      std::vector<int32_t> & ids_out, std::vector<float> & sc_out);
+};
+
 // Host-side phases of the last eval, in microseconds (ggml_time_us), and how often the graph was (re)built.
 struct llama_shadow_eval_profile {
     int64_t prep_us    = 0; // batch, KV slot, graph reuse check or rebuild, inputs: before the first kernel can run

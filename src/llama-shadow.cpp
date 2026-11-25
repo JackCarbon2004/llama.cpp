@@ -1060,3 +1060,147 @@ size_t llama_shadow_calib::count_probe_mismatches() const {
     }
     return bad;
 }
+
+//
+// llama_shadow_table
+//
+
+std::unique_ptr<llama_shadow_table> llama_shadow_table::load(const std::string & path) {
+    gguf_init_params ip = { /*.no_alloc =*/ true, /*.ctx =*/ nullptr };
+    gguf_context * raw = gguf_init_from_file(path.c_str(), ip);
+    if (!raw) {
+        throw std::runtime_error("llama_shadow_table: cannot read GGUF " + path);
+    }
+    gguf_context_ptr ctx(raw);
+    auto key = [&](const char * name) {
+        const int64_t id = gguf_find_key(raw, (std::string("shadow_table.") + name).c_str());
+        if (id < 0) {
+            throw std::runtime_error(std::string("llama_shadow_table: missing key shadow_table.") + name);
+        }
+        return id;
+    };
+    auto u32 = [&](const char * name) {
+        const int64_t id = key(name);
+        if (gguf_get_kv_type(raw, id) != GGUF_TYPE_UINT32) {
+            throw std::runtime_error(std::string("llama_shadow_table: shadow_table.") + name + " is not uint32");
+        }
+        return gguf_get_val_u32(raw, id);
+    };
+    auto str = [&](const char * name) {
+        const int64_t id = key(name);
+        if (gguf_get_kv_type(raw, id) != GGUF_TYPE_STRING) {
+            throw std::runtime_error(std::string("llama_shadow_table: shadow_table.") + name + " is not a string");
+        }
+        return std::string(gguf_get_val_str(raw, id));
+    };
+    auto arr = [&](const char * name, gguf_type type, size_t n_expected) {
+        const int64_t id = key(name);
+        if (gguf_get_kv_type(raw, id) != GGUF_TYPE_ARRAY || gguf_get_arr_type(raw, id) != type) {
+            throw std::runtime_error(std::string("llama_shadow_table: shadow_table.") + name + " has the wrong type");
+        }
+        const size_t n = gguf_get_arr_n(raw, id);
+        if (n_expected != SIZE_MAX && n != n_expected) {
+            throw std::runtime_error(format("llama_shadow_table: shadow_table.%s has %zu values, expected %zu", name, n, n_expected));
+        }
+        return std::make_pair(gguf_get_arr_data(raw, id), n);
+    };
+    if (u32("version") != 1) {
+        throw std::runtime_error("llama_shadow_table: unsupported shadow_table.version (expected 1)");
+    }
+    auto t = std::make_unique<llama_shadow_table>();
+    t->path       = path;
+    t->n_passes   = (int32_t) u32("n_passes");
+    t->k          = (int32_t) u32("k");
+    t->calibrated = str("score") == "calibrated";
+    t->source     = str("source");
+    if (t->n_passes <= 0 || t->k <= 0 || t->k > 255) {
+        throw std::runtime_error("llama_shadow_table: bad n_passes or k");
+    }
+    const auto [tok_p, n_tok] = arr("token_ids", GGUF_TYPE_INT32, SIZE_MAX);
+    const size_t row = (size_t) t->n_passes * t->k;
+    const auto [ids_p, n_ids] = arr("ids", GGUF_TYPE_UINT8, n_tok * row);
+    const auto [sc_p, n_sc]   = arr("scores", GGUF_TYPE_FLOAT32, n_tok * row);
+    const auto [gi_p, n_gi]   = arr("global_ids", GGUF_TYPE_UINT8, row);
+    const auto [gs_p, n_gs]   = arr("global_scores", GGUF_TYPE_FLOAT32, row);
+    GGML_UNUSED(n_ids); GGML_UNUSED(n_sc); GGML_UNUSED(n_gi); GGML_UNUSED(n_gs);
+    t->token_ids.assign((const int32_t *) tok_p, (const int32_t *) tok_p + n_tok);
+    t->ids.assign((const uint8_t *) ids_p, (const uint8_t *) ids_p + n_tok * row);
+    t->scores.assign((const float *) sc_p, (const float *) sc_p + n_tok * row);
+    t->global_ids.assign((const uint8_t *) gi_p, (const uint8_t *) gi_p + row);
+    t->global_scores.assign((const float *) gs_p, (const float *) gs_p + row);
+    for (size_t i = 1; i < t->token_ids.size(); ++i) {
+        if (t->token_ids[i] <= t->token_ids[i - 1]) {
+            throw std::runtime_error("llama_shadow_table: token ids are not increasing");
+        }
+    }
+    for (size_t r = 0; r * t->k < t->scores.size(); ++r) {
+        for (int32_t j = 0; j < t->k; ++j) {
+            const float s = t->scores[r * t->k + j];
+            if (!(s >= 0.0f && s <= 1.0f) || (j > 0 && s > t->scores[r * t->k + j - 1])) {
+                throw std::runtime_error("llama_shadow_table: scores must be in [0, 1] and descending within a row");
+            }
+        }
+    }
+    // probes written by the exporter from its NumPy arrays
+    const auto [pt_p, n_pt] = arr("probe.token", GGUF_TYPE_INT32, SIZE_MAX);
+    const auto [pp_p, n_pp] = arr("probe.pass", GGUF_TYPE_INT32, n_pt);
+    const auto [pi_p, n_pi] = arr("probe.ids", GGUF_TYPE_UINT8, n_pt * t->k);
+    const auto [ps_p, n_ps] = arr("probe.scores", GGUF_TYPE_FLOAT32, n_pt * t->k);
+    GGML_UNUSED(n_pp); GGML_UNUSED(n_pi); GGML_UNUSED(n_ps);
+    for (size_t i = 0; i < n_pt; ++i) {
+        const uint8_t * ri = nullptr;
+        const float   * rs = nullptr;
+        const int32_t pass = ((const int32_t *) pp_p)[i];
+        if (pass < 0 || pass >= t->n_passes) {
+            throw std::runtime_error("llama_shadow_table: probe pass out of range");
+        }
+        t->lookup(((const int32_t *) pt_p)[i], pass, &ri, &rs);
+        if (std::memcmp(ri, (const uint8_t *) pi_p + i * t->k, t->k) != 0 ||
+            std::memcmp(rs, (const float *) ps_p + i * t->k, t->k * sizeof(float)) != 0) {
+            throw std::runtime_error(format("llama_shadow_table: probe %zu disagrees with the exporter", i));
+        }
+    }
+    return t;
+}
+
+bool llama_shadow_table::lookup(llama_token token, int32_t pass, const uint8_t ** row_ids, const float ** row_scores) const {
+    const auto it = std::lower_bound(token_ids.begin(), token_ids.end(), (int32_t) token);
+    if (it != token_ids.end() && *it == token) {
+        const size_t off = ((size_t) (it - token_ids.begin()) * n_passes + pass) * k;
+        *row_ids    = ids.data() + off;
+        *row_scores = scores.data() + off;
+        return true;
+    }
+    *row_ids    = global_ids.data() + (size_t) pass * k;
+    *row_scores = global_scores.data() + (size_t) pass * k;
+    return false;
+}
+
+void llama_shadow_table::merge_union(const int32_t * ids_a, const float * sc_a, int32_t n_a,
+                                     const int32_t * ids_b, const float * sc_b, int32_t n_b, int32_t cap,
+                                     std::vector<int32_t> & ids_out, std::vector<float> & sc_out) {
+    std::vector<std::pair<int32_t, float>> m;
+    auto add = [&](int32_t e, float s) {
+        for (auto & x : m) {
+            if (x.first == e) {
+                x.second = std::max(x.second, s);
+                return;
+            }
+        }
+        m.emplace_back(e, s);
+    };
+    for (int32_t i = 0; i < n_a; ++i) add(ids_a[i], sc_a[i]);
+    for (int32_t i = 0; i < n_b; ++i) add(ids_b[i], sc_b[i]);
+    std::sort(m.begin(), m.end(), [](const auto & x, const auto & y) {
+        return x.second != y.second ? x.second > y.second : x.first < y.first;
+    });
+    if ((int32_t) m.size() > cap) {
+        m.resize(cap);
+    }
+    ids_out.clear();
+    sc_out.clear();
+    for (const auto & x : m) {
+        ids_out.push_back(x.first);
+        sc_out.push_back(x.second);
+    }
+}

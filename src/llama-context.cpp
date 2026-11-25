@@ -51,6 +51,16 @@ struct llama_context::shadow_controller {
     // Optional per-visit calibration map (LLAMA_SHADOW_CALIB): hint scores become P(expert selected) before the gate
     std::unique_ptr<llama_shadow_calib> calib;
 
+    // Prelude token table (LLAMA_SHADOW_TABLE): its hints for visits [0, table->n_passes) are submitted from the
+    // sampling hook, before the shadow runs. Mode replace: the shadow does not hint those visits; union: the shadow's
+    // hint for them replaces the table's with the union of both (best n_expert_used by score), as a newer generation.
+    std::unique_ptr<llama_shadow_table> table;
+    bool   table_union     = false;
+    float  table_gate      = 0.0f;   // optional extra threshold on table scores before submission
+    size_t table_hints     = 0;
+    size_t table_seen      = 0;      // sampled tokens found in the table (others use the global fallback)
+    size_t table_tokens    = 0;
+
     // Chunked hint release (LLAMA_SHADOW_CHUNKS): a single-token eval submits each chunk's hints as soon as that chunk
     // of the visit schedule is computed, instead of all visits after the whole step. Telemetry per chunk: time from
     // eval start to release (worker thread).
@@ -190,6 +200,25 @@ struct llama_context::shadow_controller {
                 throw std::runtime_error("LLAMA_SHADOW_CHUNKS: chunk ends must increase within (0, n_visits]");
             }
             ctrl->chunk_ends = sh->route_chunk_ends();
+
+            if (const char * tab = getenv("LLAMA_SHADOW_TABLE"); tab && *tab) {
+                ctrl->table = llama_shadow_table::load(tab);
+                if (ctrl->table->n_passes > sh->n_visits() || ctrl->table->k > sh->n_expert_used()) {
+                    throw std::runtime_error("prelude table has more passes or experts than the shadow");
+                }
+                for (int32_t v = 0; v < ctrl->table->n_passes; ++v) {   // table passes are the first visits (prelude)
+                    if ((int32_t) sh->schedule_phys()[v] != v || (uint32_t) v >= sh->core_start()) {
+                        throw std::runtime_error("prelude table passes do not match the shadow's prelude visits");
+                    }
+                }
+                const char * mode = getenv("LLAMA_SHADOW_TABLE_MODE");
+                const std::string m = mode ? mode : "replace";
+                if (m != "replace" && m != "union") {
+                    throw std::runtime_error("LLAMA_SHADOW_TABLE_MODE must be replace or union");
+                }
+                ctrl->table_union = m == "union";
+                ctrl->table_gate  = std::max(0.0f, env_float("LLAMA_SHADOW_TABLE_GATE", 0.0f));
+            }
             ctrl->chunk_release_us_sum.assign(ctrl->chunk_ends.size(), 0);
             ctrl->chunk_release_n.assign(ctrl->chunk_ends.size(), 0);
 
@@ -280,6 +309,17 @@ struct llama_context::shadow_controller {
                         ctrl->calib->n_visits(), ctrl->calib->probe_visit.size(), ctrl->calib->source.c_str());
             } else {
                 LLAMA_LOG_INFO("llama_shadow: calibration = none; gate thresholds the raw top-k softmax\n");
+            }
+            if (ctrl->table) {
+                LLAMA_LOG_INFO("llama_shadow: table = '%s' (passes = %d, k = %d, tokens = %zu, scores = %s, mode = %s, table_gate = %.4f, source = %s)\n",
+                        ctrl->table->path.c_str(), ctrl->table->n_passes, ctrl->table->k, ctrl->table->token_ids.size(),
+                        ctrl->table->calibrated ? "calibrated" : "raw", ctrl->table_union ? "union" : "replace",
+                        ctrl->table_gate, ctrl->table->source.c_str());
+                if (!ctrl->calib) {
+                    LLAMA_LOG_WARN("llama_shadow: table scores are P(selected) but the shadow's are raw softmax (no LLAMA_SHADOW_CALIB); one gate applies to both\n");
+                }
+            } else {
+                LLAMA_LOG_INFO("llama_shadow: table = none\n");
             }
             if (!ctrl->chunk_ends.empty()) {
                 std::string ends;
@@ -437,6 +477,10 @@ struct llama_context::shadow_controller {
         prefetched_pos       = pos;
         next_pos             = pos + 1;
 
+        if (table && cache) {
+            submit_table_hints(token, pos);
+        }
+
         job j;
         j.epoch        = epoch;
         j.tokens       = { token };
@@ -446,6 +490,37 @@ struct llama_context::shadow_controller {
         enqueue_or_run(std::move(j));
 
         hook_overhead_us += ggml_time_us() - t0;
+    }
+
+    // Table hints for the prelude visits of the token just sampled (main thread, sampling hook)
+    void submit_table_hints(llama_token token, llama_pos pos) {
+        const auto & sched = shadow->schedule_target_slot();
+        const int64_t now = ggml_time_us();
+        std::vector<llama_moe_hint> batch;
+        batch.reserve(table->n_passes);
+        bool seen = false;
+        for (int32_t v = 0; v < table->n_passes; ++v) {
+            const uint8_t * ri = nullptr;
+            const float   * rs = nullptr;
+            seen = table->lookup(token, v, &ri, &rs);
+            llama_moe_hint h;
+            h.epoch       = epoch;
+            h.pos         = pos;
+            h.visit       = v;
+            h.target_slot = (int32_t) sched[v];
+            h.generation  = 1;
+            h.submit_us   = now;
+            for (int32_t i = 0; i < table->k; ++i) {
+                if (rs[i] >= table_gate) {
+                    h.ids.push_back(ri[i]);
+                    h.scores.push_back(rs[i]);
+                }
+            }
+            batch.push_back(std::move(h));
+        }
+        table_tokens++;
+        table_seen += seen ? 1 : 0;
+        table_hints += cache->submit_hints(std::move(batch));
     }
 
     llama_moe_cache_ubatch_info on_ubatch(const llama_ubatch & ubatch) {
@@ -589,6 +664,29 @@ struct llama_context::shadow_controller {
                     } else {
                         h.scores.assign(so.scores.data() + base, so.scores.data() + base + n_used);
                     }
+                    if (table && v < table->n_passes) {
+                        if (!table_union) {
+                            continue;   // the table hinted this visit at the sampling hook
+                        }
+                        const uint8_t * ri = nullptr;
+                        const float   * rs = nullptr;
+                        table->lookup(j.tokens[t], v, &ri, &rs);
+                        std::vector<int32_t> tid;
+                        std::vector<float>   tsc;
+                        for (int32_t i = 0; i < table->k; ++i) {
+                            if (rs[i] >= table_gate) {
+                                tid.push_back(ri[i]);
+                                tsc.push_back(rs[i]);
+                            }
+                        }
+                        std::vector<int32_t> uid;
+                        std::vector<float>   usc;
+                        llama_shadow_table::merge_union(tid.data(), tsc.data(), (int32_t) tid.size(),
+                                h.ids.data(), h.scores.data(), (int32_t) h.ids.size(), n_used, uid, usc);
+                        h.ids        = std::move(uid);
+                        h.scores     = std::move(usc);
+                        h.generation = j.generation + 1;   // supersedes the table's hint for this visit
+                    }
                     batch.push_back(std::move(h));
                 }
             }
@@ -703,6 +801,10 @@ struct llama_context::shadow_controller {
                 ev_us / 1000.0, ev_tok, ev_ms_per_tok,
                 hook_overhead_us / 1000.0, hook_calls, hook_ms_per_call,
                 h_sub, h_acc, b_drop, resets);
+        if (table) {
+            LLAMA_LOG_INFO("llama_shadow: table: %zu sampled tokens (%zu in the table, the rest global fallback), %zu prelude hints accepted, mode = %s\n",
+                    table_tokens, table_seen, table_hints, table_union ? "union" : "replace");
+        }
         if (!chunk_ends.empty()) {
             std::string rel;
             {
