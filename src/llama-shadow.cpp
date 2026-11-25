@@ -74,11 +74,12 @@ struct llama_shadow::impl {
         if (model_raw == nullptr) {
             throw std::runtime_error("llama_shadow: failed to load model from " + gguf_path);
         }
-        if (model_raw->arch != LLM_ARCH_INKLING2_SHADOW) {
+        // gptoss_shadow derives from inkling2_shadow (identity schedule, no loop), so both share this runtime
+        if (model_raw->arch != LLM_ARCH_INKLING2_SHADOW && model_raw->arch != LLM_ARCH_GPTOSS_SHADOW) {
             const std::string got = model_raw->arch_name();
             llama_model_free(model_raw);
             model_raw = nullptr;
-            throw std::runtime_error("llama_shadow: expected inkling2_shadow architecture, got " + got);
+            throw std::runtime_error("llama_shadow: expected inkling2_shadow or gptoss_shadow architecture, got " + got);
         }
         shadow_model = static_cast<const llama_model_inkling2_shadow *>(model_raw);
 

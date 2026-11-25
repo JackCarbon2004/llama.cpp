@@ -187,6 +187,7 @@ static const std::map<llm_arch, const char *> LLM_ARCH_NAMES = {
     { LLM_ARCH_INKLING2,         "inkling2"         },
     { LLM_ARCH_INKLING2_LOOP,    "inkling2_loop"    },
     { LLM_ARCH_INKLING2_SHADOW,  "inkling2_shadow"  },
+    { LLM_ARCH_GPTOSS_SHADOW,    "gptoss_shadow"    },
     { LLM_ARCH_DOMYN_EDGE,       "domynedge"        },
     { LLM_ARCH_UNKNOWN,          "(unknown)"        },
 };
@@ -1550,6 +1551,7 @@ bool llm_arch_supports_mixed_batch(const llm_arch & arch) {
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
         case LLM_ARCH_INKLING2_SHADOW:
+        case LLM_ARCH_GPTOSS_SHADOW:
             return false;
         default:
             return true;
@@ -1572,6 +1574,7 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
         case LLM_ARCH_INKLING2:
         case LLM_ARCH_INKLING2_LOOP:
         case LLM_ARCH_INKLING2_SHADOW:
+        case LLM_ARCH_GPTOSS_SHADOW:
         case LLM_ARCH_OLMO2:
         case LLM_ARCH_OLMOE:
         case LLM_ARCH_DEEPSEEK2:
@@ -1628,6 +1631,7 @@ bool llama_arch_supports_save(llm_arch arch) {
         case LLM_ARCH_CLEF: // the head tensors are not saved
         case LLM_ARCH_INKLING2_LOOP: // the loop tensors are not saved and the cache slots are expanded at load
         case LLM_ARCH_INKLING2_SHADOW:
+        case LLM_ARCH_GPTOSS_SHADOW:
         case LLM_ARCH_VLLM_DECISION2:
             return false;
         default:

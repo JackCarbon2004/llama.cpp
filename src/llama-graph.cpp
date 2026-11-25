@@ -3205,7 +3205,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
         cb(kq, "kq", il);
 
-        if (model.arch == LLM_ARCH_INKLING2_SHADOW && k->type == GGML_TYPE_F32) {
+        if ((model.arch == LLM_ARCH_INKLING2_SHADOW || model.arch == LLM_ARCH_GPTOSS_SHADOW) && k->type == GGML_TYPE_F32) {
             ggml_prec_set_acc(kq, GGML_PREC_F32);
         } else {
             ggml_prec_set_acc(kq, GGML_PREC_BF16);
@@ -3249,7 +3249,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
 
         ggml_tensor * kqv = ggml_mul_mat(ctx0, v, kq);
-        if (model.arch == LLM_ARCH_INKLING2_SHADOW && v->type == GGML_TYPE_F32) {
+        if ((model.arch == LLM_ARCH_INKLING2_SHADOW || model.arch == LLM_ARCH_GPTOSS_SHADOW) && v->type == GGML_TYPE_F32) {
             ggml_prec_set_acc(kqv, GGML_PREC_F32);
         }
         cb(kqv, "kqv", il);

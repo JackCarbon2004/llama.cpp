@@ -2281,7 +2281,7 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
 
     // determine vocab type
     {
-        if (!ml.get_key(LLM_KV_TOKENIZER_MODEL, tokenizer_model, ml.get_arch() != LLM_ARCH_INKLING2_SHADOW)) {
+        if (!ml.get_key(LLM_KV_TOKENIZER_MODEL, tokenizer_model, ml.get_arch() != LLM_ARCH_INKLING2_SHADOW && ml.get_arch() != LLM_ARCH_GPTOSS_SHADOW)) {
             tokenizer_model = "no_vocab";
         }
         ml.get_key(LLM_KV_TOKENIZER_PRE,   tokenizer_pre, false);

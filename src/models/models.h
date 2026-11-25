@@ -2632,6 +2632,22 @@ struct llama_model_inkling2_shadow : public llama_model_base {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+// route-only gpt-oss shadow predictor (gptoss/shadow.py): plain pre-LN blocks with tiny experts, one visit per layer.
+// Derives from inkling2_shadow for its fields (schedule, chunk ends, precast weights), which llama_shadow reads; the
+// schedule is the identity and core_start = core_end = n_layer (no loop).
+struct llama_model_gptoss_shadow : public llama_model_inkling2_shadow {
+    llama_model_gptoss_shadow(const struct llama_model_params & params) : llama_model_inkling2_shadow(params) {}
+    void load_arch_hparams(llama_model_loader & ml) override;
+    void load_arch_tensors(llama_model_loader & ml) override;
+    void post_arch_tensors(llama_model_loader & ml) override;
+
+    struct graph : public llm_graph_context {
+        graph(const llm_graph_params & params);
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
+};
+
 struct llama_model_lfm2 : public llama_model_base {
     llama_model_lfm2(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
