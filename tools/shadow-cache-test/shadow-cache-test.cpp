@@ -104,6 +104,50 @@ bool test_pump_ingest_from_previous_token() {
     return true;
 }
 
+// LLAMA_MOE_CACHE_PREFETCH_BUDGET: a hint the budget cut is collected again at the next lookup; one cut before any of it
+// was uploaded is not counted as issued, and misses its deadline if it is still starved when its visit comes
+bool test_budget_carry() {
+    llama_moe_hint_queue q(make_cfg(/*lead=*/4));
+    for (int32_t v = 1; v <= 4; ++v) {
+        CHECK(q.submit(make_hint(1, 10, v, 1, { v, v + 8 })));
+    }
+    std::vector<llama_moe_hint_queue::issued_hint> issued;
+    q.drain(1, 10, 0, (int32_t) kSched8[0], 2000);
+    q.collect_to_issue(10, 0, 2000, issued);
+    CHECK(issued.size() == 4);
+    for (const auto & it : issued) {
+        CHECK(it.first_issue);
+    }
+    q.carry(issued[2], /*unstarted=*/true);   // visit 3: nothing uploaded
+    q.carry(issued[3], /*unstarted=*/false);  // visit 4: partly uploaded
+    auto st = q.stats();
+    CHECK(st.issued_hints == 3);
+    CHECK(st.lead_count == 3 && st.lead_sum == 1 + 2 + 4);
+
+    q.drain(1, 10, 1, (int32_t) kSched8[1], 2500);
+    q.collect_to_issue(10, 1, 2500, issued);
+    CHECK(issued.size() == 2);                // visits 3 and 4 again (visit 2 was issued and not carried)
+    CHECK(issued[0].visit == 3 && issued[0].first_issue && issued[0].lead == 2);
+    CHECK(issued[1].visit == 4 && !issued[1].first_issue && issued[1].lead == 3);
+    st = q.stats();
+    CHECK(st.issued_hints == 4);
+    CHECK(st.dest_had_hint == 1 && st.dest_missed_deadline == 0);
+
+    q.carry(issued[0], /*unstarted=*/true);   // visit 3 starved again
+    q.drain(1, 10, 2, (int32_t) kSched8[2], 3000);
+    q.collect_to_issue(10, 2, 3000, issued);
+    CHECK(issued.size() == 1 && issued[0].visit == 3 && issued[0].lead == 1); // still open, now lead 1
+    q.carry(issued[0], /*unstarted=*/true);
+    q.drain(1, 10, 3, (int32_t) kSched8[3], 3500);
+    st = q.stats();
+    CHECK(st.issued_hints == 3);
+    CHECK(st.missed_deadline_by_visit[3] == 1 && st.dest_missed_deadline == 1);
+    // not carried: issued once, not again
+    q.collect_to_issue(10, 3, 3500, issued);
+    CHECK(issued.empty());
+    return true;
+}
+
 bool test_lead_window_and_retirement() {
     llama_moe_hint_queue q(make_cfg(/*lead=*/4));
     for (int32_t v = 0; v < 8; ++v) {
@@ -1168,6 +1212,7 @@ int main(int argc, char ** argv) {
 
     run_test("lead_window_and_retirement",     test_lead_window_and_retirement());
     run_test("pump_ingest_from_prev_token",    test_pump_ingest_from_previous_token());
+    run_test("budget_carry",                   test_budget_carry());
     run_test("clock_timeline",                 test_clock_timeline());
     run_test("clock_full",                     test_clock_full());
     run_test("sparse_gaps_no_compression",     test_sparse_gaps_no_compression());

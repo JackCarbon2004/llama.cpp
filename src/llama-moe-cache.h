@@ -92,6 +92,7 @@ public:
         int32_t              pos         = -1;
         size_t               lead        = 0; // dest_ord - cur_ord
         std::vector<int32_t> ids;
+        bool                 first_issue = false; // this collection is the hint's first issue
     };
 
     llama_moe_hint_queue() = default;
@@ -106,6 +107,10 @@ public:
     // Target scheduler thread API
     void drain(uint64_t epoch, int32_t cur_pos, int32_t cur_visit, int32_t cur_slot, int64_t now_us);
     void collect_to_issue(int32_t cur_pos, int32_t cur_visit, int64_t now_us, std::vector<issued_hint> & out);
+    // LLAMA_MOE_CACHE_PREFETCH_BUDGET: the upload budget of the lookup that collected h ran out before all of h was
+    // uploaded; collect it again at the next lookup (the experts already uploaded are then skipped). unstarted: none of
+    // it was uploaded and this was its first issue, so it counts as not issued yet (issue stats and deadline)
+    void carry(const issued_hint & h, bool unstarted);
     // as drain, without retiring or deadline accounting for cur: moves the inbox into the timeline (for a pump between
     // lookups, e.g. the sampling hook issuing the next token's first visits)
     void ingest(uint64_t epoch, int32_t cur_pos, int32_t cur_visit);
@@ -125,6 +130,7 @@ private:
         llama_moe_hint hint;
         bool           issued           = false;
         uint32_t       issued_gen       = 0;
+        bool           carry            = false; // collect again although issued (LLAMA_MOE_CACHE_PREFETCH_BUDGET)
         size_t         first_issue_lead = 0;
         int64_t        first_issue_us   = 0;
     };

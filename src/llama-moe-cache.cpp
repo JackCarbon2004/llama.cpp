@@ -81,6 +81,10 @@ struct moe_cache_prefetch_stats {
     size_t  demand_evictions   = 0;
     size_t  prefetch_evictions = 0;
     int64_t sync_wait_us       = 0;
+    // LLAMA_MOE_CACHE_PREFETCH_BUDGET
+    size_t  budget_cut_lookups = 0; // lookups (and pump calls) whose budget ran out with uploads left
+    size_t  budget_carried     = 0; // hints cut by the budget (live: carried to a later lookup; replay: retried)
+    size_t  budget_unstarted   = 0; // of those, nothing uploaded yet
     // LLAMA_MOE_CACHE_CLOCK: the clock and the current lookup's record, if set; each join is reported just before its
     // wait (llama_moe_clock::lookup_join: 0 = a hit, 1 = demand reuses a reserved slot, 2 = an expired one)
     llama_moe_clock * clock        = nullptr;
@@ -724,9 +728,11 @@ void llama_moe_hint_queue::collect_to_issue(int32_t cur_pos, int32_t cur_visit, 
             continue;
         }
         timeline_entry & entry = it->second;
-        if (entry.issued && entry.hint.generation <= entry.issued_gen) {
+        if (entry.issued && !entry.carry && entry.hint.generation <= entry.issued_gen) {
             continue;
         }
+        entry.carry = false;
+        const bool first_issue = !entry.issued;
 
         std::vector<int32_t> filtered;
         filtered.reserve(entry.hint.ids.size());
@@ -762,8 +768,36 @@ void llama_moe_hint_queue::collect_to_issue(int32_t cur_pos, int32_t cur_visit, 
                 entry.hint.pos,
                 d,
                 std::move(filtered),
+                first_issue,
             });
         }
+    }
+}
+
+void llama_moe_hint_queue::carry(const issued_hint & h, bool unstarted) {
+    const int32_t n_vis = (int32_t) cfg_.schedule_target_slot.size();
+    if (n_vis <= 0 || h.pos < 0 || h.visit < 0 || h.visit >= n_vis) {
+        return;
+    }
+    auto it = timeline_.find((int64_t) h.pos * n_vis + h.visit);
+    if (it == timeline_.end()) {
+        return;
+    }
+    timeline_entry & entry = it->second;
+    entry.carry = true;
+    if (unstarted && h.first_issue && entry.issued) {
+        // undo collect_to_issue's first-issue accounting: the hint has not reached the copy stream
+        entry.issued     = false;
+        entry.issued_gen = 0;
+        sched_stats_.issued_hints--;
+        sched_stats_.lead_sum   -= entry.first_issue_lead;
+        sched_stats_.lead_count -= 1;
+        if ((size_t) entry.hint.visit < sched_stats_.lead_sum_by_visit.size()) {
+            sched_stats_.lead_sum_by_visit[entry.hint.visit]   -= entry.first_issue_lead;
+            sched_stats_.lead_count_by_visit[entry.hint.visit] -= 1;
+        }
+        entry.first_issue_lead = 0;
+        entry.first_issue_us   = 0;
     }
 }
 
@@ -884,6 +918,9 @@ struct llama_moe_cache::impl {
     std::unique_ptr<FILE, decltype(&fclose)> prefetch_file{nullptr, fclose};
     std::deque<moe_cache_hint> hints;
     size_t prefetch_lead = 1;
+    // LLAMA_MOE_CACHE_PREFETCH_BUDGET=<B>: at most B expert uploads issued per lookup (and per pump call), earliest
+    // target first; the rest stay open and are issued at a later lookup. 0 (default): no budget
+    size_t prefetch_budget = 0;
     uint64_t prefetch_lookup = 0;
     bool prefetch_eof = false;
     bool prefetch_enabled = false;
@@ -1305,6 +1342,18 @@ struct llama_moe_cache::impl {
             }
             prefetch_lead = (size_t) value;
         }
+        if (const char * pb = getenv("LLAMA_MOE_CACHE_PREFETCH_BUDGET"); pb && *pb) {
+            char * end = nullptr;
+            const long value = std::strtol(pb, &end, 10);
+            if (*end || value < 0) {
+                LLAMA_LOG_WARN("llama_moe_cache: LLAMA_MOE_CACHE_PREFETCH_BUDGET must be >= 0; ignored\n");
+            } else {
+                prefetch_budget = (size_t) value;
+                if (prefetch_budget > 0) {
+                    LLAMA_LOG_INFO("llama_moe_cache: prefetch budget = %zu expert uploads per lookup\n", prefetch_budget);
+                }
+            }
+        }
 
         for (device & d : devices) {
             if (!d.buf) {
@@ -1429,7 +1478,14 @@ struct llama_moe_cache::impl {
     // t_pos / t_visit / t_lead: the hint's target and lead (live hints), for LLAMA_MOE_CACHE_CLOCK only
     bool issue_hint_upload(const group & current_group, int32_t current_layer, int32_t target_layer,
             const std::vector<int32_t> & hint_ids, uint64_t dest_lookup,
-            int32_t t_pos = -1, int32_t t_visit = -1, int32_t t_lead = -1) {
+            int32_t t_pos = -1, int32_t t_visit = -1, int32_t t_lead = -1,
+            size_t cap = SIZE_MAX, size_t * n_uploaded = nullptr, bool * cut = nullptr) {
+        if (n_uploaded) {
+            *n_uploaded = 0;
+        }
+        if (cut) {
+            *cut = false;
+        }
         if (target_layer < 0 || (size_t) target_layer >= layers.size() || layers[target_layer].ig < 0) {
             return true;
         }
@@ -1447,6 +1503,13 @@ struct llama_moe_cache::impl {
         for (int32_t e : hint_ids) {
             if (e < 0 || e >= g.lru.n_expert || g.lru.slot_map[il][e] < g.n_slots) {
                 continue;
+            }
+            if (prefetch_fills.size() >= cap) {
+                // LLAMA_MOE_CACHE_PREFETCH_BUDGET: uploads of this hint are left for a later lookup
+                if (cut) {
+                    *cut = true;
+                }
+                break;
             }
             const int32_t s = g.lru.victim(&g == &current_group ? current_layer : -1, prefetch_lookup);
             if (s < 0) {
@@ -1532,6 +1595,9 @@ struct llama_moe_cache::impl {
         prefetch_batches.clear();
         prefetch_stats.issued += prefetch_fills.size();
         prefetch_stats.bytes  += bytes;
+        if (n_uploaded) {
+            *n_uploaded = prefetch_fills.size();
+        }
         return true;
     }
 
@@ -1540,14 +1606,32 @@ struct llama_moe_cache::impl {
         clock_issue_pos   = cur_pos;
         clock_issue_visit = cur_visit;
         clock_pumped      = current_layer < 0; // pump_live_prefetch, at the sampling hook
+        size_t left = prefetch_budget > 0 ? prefetch_budget : SIZE_MAX;
+        bool   any_cut = false;
         for (const auto & item : live_issued) {
-            if (!issue_hint_upload(current_group, current_layer, item.target_slot, item.ids, prefetch_lookup + item.lead,
-                        item.pos, item.visit, (int32_t) item.lead)) {
+            size_t n_up = 0;
+            bool   cut  = false;
+            const bool ok = issue_hint_upload(current_group, current_layer, item.target_slot, item.ids, prefetch_lookup + item.lead,
+                        item.pos, item.visit, (int32_t) item.lead, left, &n_up, &cut);
+            if (ok && prefetch_budget > 0) {
+                left -= std::min(left, n_up);
+                if (cut) {
+                    const bool unstarted = n_up == 0;
+                    live_queue.carry(item, unstarted);
+                    prefetch_stats.budget_carried++;
+                    prefetch_stats.budget_unstarted += unstarted && item.first_issue ? 1 : 0;
+                    any_cut = true;
+                }
+            }
+            if (!ok) {
                 LLAMA_LOG_WARN("llama_moe_cache: live prefetch stopped at lookup %llu (CUDA event unavailable)\n",
                     (unsigned long long) prefetch_lookup);
                 prefetch_mode = prefetch_mode_t::NONE;
                 return;
             }
+        }
+        if (any_cut) {
+            prefetch_stats.budget_cut_lookups++;
         }
     }
 
@@ -1660,14 +1744,31 @@ struct llama_moe_cache::impl {
         clock_issue_pos   = ubatch_info.pos;
         clock_issue_visit = clock_visit;
         clock_pumped      = false;
+        size_t left = prefetch_budget > 0 ? prefetch_budget : SIZE_MAX;
+        bool   any_cut = false;
         for (size_t i = 0; i < hints.size(); ++i) {
             const moe_cache_hint & hint = hints[i];
-            // the replay's target is i + 1 lookups ahead (its visit and token follow from the lookup order)
-            if (!issue_hint_upload(current_group, current_layer, hint.layer, hint.ids, prefetch_lookup + i + 1,
-                        -1, -1, (int32_t) (i + 1))) {
+            size_t n_up = 0;
+            bool   cut  = false;
+            // the replay's target is i + 1 lookups ahead (its visit and token follow from the lookup order); a hint cut
+            // by the budget is issued again at the next lookup, as every lookup issues its whole lead window
+            const bool ok = issue_hint_upload(current_group, current_layer, hint.layer, hint.ids, prefetch_lookup + i + 1,
+                        -1, -1, (int32_t) (i + 1), left, &n_up, &cut);
+            if (ok && prefetch_budget > 0) {
+                left -= std::min(left, n_up);
+                if (cut) {
+                    prefetch_stats.budget_carried++;
+                    prefetch_stats.budget_unstarted += n_up == 0 ? 1 : 0;
+                    any_cut = true;
+                }
+            }
+            if (!ok) {
                 stop_prefetch("CUDA event unavailable");
                 return;
             }
+        }
+        if (any_cut) {
+            prefetch_stats.budget_cut_lookups++;
         }
     }
 
@@ -1986,6 +2087,10 @@ struct llama_moe_cache::impl {
                 stats_small.misses + stats_large.misses, prefetch_stats.bytes / 1024.0 / 1024.0,
                 prefetch_stats.demand_evictions + prefetch_stats.prefetch_evictions,
                 prefetch_stats.demand_evictions, prefetch_stats.prefetch_evictions);
+            if (prefetch_budget > 0) {
+                LLAMA_LOG_INFO("llama_moe_cache: prefetch budget = %zu uploads per lookup: cut at %zu lookups, %zu hints carried (%zu not started)\n",
+                    prefetch_budget, prefetch_stats.budget_cut_lookups, prefetch_stats.budget_carried, prefetch_stats.budget_unstarted);
+            }
             for (const device & d : devices) {
                 if (d.event_pool) {
                     LLAMA_LOG_INFO("llama_moe_cache: upload event pool: created = %zu, reused = %zu, per expert = %d\n",
