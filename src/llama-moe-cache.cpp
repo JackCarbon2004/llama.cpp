@@ -1,5 +1,6 @@
 #include "llama-moe-cache.h"
 #include "llama-moe-clock.h"
+#include "llama-moe-inflight.h"
 
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -7,6 +8,7 @@
 #include "llama-model.h"
 
 #include "ggml-cpp.h"
+#include "ggml-cuda-clock.h" // ggml_backend_cuda_event_query_t (0013), for LLAMA_MOE_CACHE_PREFETCH_INFLIGHT
 
 #include <algorithm>
 #include <cmath>
@@ -85,6 +87,18 @@ struct moe_cache_prefetch_stats {
     size_t  budget_cut_lookups = 0; // lookups (and pump calls) whose budget ran out with uploads left
     size_t  budget_carried     = 0; // hints cut by the budget (live: carried to a later lookup; replay: retried)
     size_t  budget_unstarted   = 0; // of those, nothing uploaded yet
+    // LLAMA_MOE_CACHE_PREFETCH_INFLIGHT: like the budget's, for hints cut by the in-flight cap (a tie counts here)
+    size_t  inflight_cut_lookups = 0;
+    size_t  inflight_carried     = 0;
+    size_t  inflight_unstarted   = 0;
+    size_t  inflight_issues      = 0; // issue calls (lookups and pump calls) that asked a stream for its queued experts
+    size_t  inflight_pending_sum = 0; // queued experts found at those calls
+    size_t  inflight_full        = 0; // of those calls, pending >= the cap (nothing could be added)
+    size_t  inflight_queries     = 0; // event queries
+    int64_t inflight_query_us    = 0;
+    // LLAMA_MOE_CACHE_PREFETCH_GATE
+    size_t  gate_records = 0;          // lookups with demand uploads that recorded the gate event
+    size_t  gate_waits   = 0;          // of those, the prefetch stream waited on it (the lookup issued prefetch uploads)
     // LLAMA_MOE_CACHE_CLOCK: the clock and the current lookup's record, if set; each join is reported just before its
     // wait (llama_moe_clock::lookup_join: 0 = a hit, 1 = demand reuses a reserved slot, 2 = an expired one)
     llama_moe_clock * clock        = nullptr;
@@ -842,6 +856,13 @@ struct llama_moe_cache::impl {
         ggml_backend_ptr prefetch_backend;
         ggml_backend_event_ptr prefetch_ready;
         std::shared_ptr<moe_cache_event_pool> event_pool; // LLAMA_MOE_CACHE_EVENT_POOL / LLAMA_MOE_CACHE_EXPERT_EVENTS
+        // LLAMA_MOE_CACHE_PREFETCH_INFLIGHT: the prefetch stream's batches in issue order (holding them keeps their
+        // events out of the pool until they are found completed)
+        llama_moe_inflight_fifo<std::shared_ptr<moe_cache_prefetch_batch>> inflight;
+        // LLAMA_MOE_CACHE_PREFETCH_GATE: recorded on the compute stream after a lookup's demand uploads, waited on by the
+        // prefetch stream before that lookup's prefetch uploads; one event is enough, as the wait is queued before the
+        // next record and captures the record it follows
+        ggml_backend_event_ptr demand_done;
     };
 
     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
@@ -921,6 +942,15 @@ struct llama_moe_cache::impl {
     // LLAMA_MOE_CACHE_PREFETCH_BUDGET=<B>: at most B expert uploads issued per lookup (and per pump call), earliest
     // target first; the rest stay open and are issued at a later lookup. 0 (default): no budget
     size_t prefetch_budget = 0;
+    // LLAMA_MOE_CACHE_PREFETCH_INFLIGHT=<K>: at each issue (lookup or pump call), at most K - (experts still queued on
+    // the device's prefetch stream) uploads are added, earliest target first; the rest are carried (live) or issued
+    // again (replay) like the budget's. Needs 0013's event query. 0 (default): no cap
+    size_t prefetch_inflight = 0;
+    ggml_backend_cuda_event_query_t event_query = nullptr;
+    std::vector<int64_t> inflight_room; // per device, for the current issue call: uploads left under the cap, -1 = not asked
+    // LLAMA_MOE_CACHE_PREFETCH_GATE=1: a lookup's prefetch uploads wait (on the GPU) for its demand uploads
+    bool prefetch_gate = false;
+    bool gate_armed    = false; // the current lookup recorded its device's demand_done
     uint64_t prefetch_lookup = 0;
     bool prefetch_eof = false;
     bool prefetch_enabled = false;
@@ -1354,6 +1384,18 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+        if (const char * pk = getenv("LLAMA_MOE_CACHE_PREFETCH_INFLIGHT"); pk && *pk) {
+            char * end = nullptr;
+            const long value = std::strtol(pk, &end, 10);
+            if (*end || value < 0) {
+                LLAMA_LOG_WARN("llama_moe_cache: LLAMA_MOE_CACHE_PREFETCH_INFLIGHT must be >= 0; ignored\n");
+            } else {
+                prefetch_inflight = (size_t) value;
+            }
+        }
+        if (const char * pg = getenv("LLAMA_MOE_CACHE_PREFETCH_GATE"); pg && *pg) {
+            prefetch_gate = std::atoi(pg) != 0;
+        }
 
         for (device & d : devices) {
             if (!d.buf) {
@@ -1372,10 +1414,33 @@ struct llama_moe_cache::impl {
                 const std::string uparams = uprio && *uprio ? std::string("stream_priority=") + uprio : std::string();
                 d.prefetch_backend.reset(ggml_backend_dev_init(dev, uparams.empty() ? nullptr : uparams.c_str()));
             }
+            if (d.prefetch_backend && prefetch_inflight > 0 && !event_query) {
+                event_query = (ggml_backend_cuda_event_query_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_event_query");
+            }
+            if (d.prefetch_backend && prefetch_gate) {
+                d.demand_done.reset(ggml_backend_event_new(dev));
+            }
         }
         if (std::none_of(devices.begin(), devices.end(), [](const device & d) { return bool(d.prefetch_backend); })) {
             LLAMA_LOG_WARN("llama_moe_cache: prefetch disabled (no CUDA cache device with events)\n");
             return false;
+        }
+        inflight_room.assign(devices.size(), -1);
+        if (prefetch_inflight > 0) {
+            if (!event_query) {
+                LLAMA_LOG_WARN("llama_moe_cache: LLAMA_MOE_CACHE_PREFETCH_INFLIGHT ignored (no CUDA event query; needs 0013)\n");
+                prefetch_inflight = 0;
+            } else {
+                LLAMA_LOG_INFO("llama_moe_cache: prefetch inflight = %zu experts queued on the prefetch stream at most\n", prefetch_inflight);
+            }
+        }
+        if (prefetch_gate) {
+            if (std::any_of(devices.begin(), devices.end(), [](const device & d) { return d.prefetch_backend && !d.demand_done; })) {
+                LLAMA_LOG_WARN("llama_moe_cache: LLAMA_MOE_CACHE_PREFETCH_GATE ignored (cannot create its event)\n");
+                prefetch_gate = false;
+            } else {
+                LLAMA_LOG_INFO("llama_moe_cache: prefetch gate = 1 (a lookup's prefetch uploads wait for its demand uploads)\n");
+            }
         }
         {
             auto env_on = [](const char * name) { const char * v = getenv(name); return v && *v && std::atoi(v) != 0; };
@@ -1550,6 +1615,12 @@ struct llama_moe_cache::impl {
             ggml_backend_event_record(d.prefetch_ready.get(), d.backend);
             ggml_backend_event_wait(d.prefetch_backend.get(), d.prefetch_ready.get());
         }
+        // LLAMA_MOE_CACHE_PREFETCH_GATE: the lookup's first prefetch upload on its own device waits for its demand uploads
+        if (gate_armed && current_group.id == g.id) {
+            ggml_backend_event_wait(d.prefetch_backend.get(), d.demand_done.get());
+            gate_armed = false;
+            prefetch_stats.gate_waits++;
+        }
         if (clock) {
             clock_cpu.issue_record += ggml_time_us() - t_rd;
         }
@@ -1592,6 +1663,11 @@ struct llama_moe_cache::impl {
                     [](const moe_cache_lru::fill & a, const moe_cache_lru::fill & b) { return a.expert < b.expert; });
             bytes = upload_batch(*batch, prefetch_fills);
         }
+        if (prefetch_inflight > 0) {
+            for (const auto & b : prefetch_batches) {
+                d.inflight.push(b, expert_events ? 1 : prefetch_fills.size());
+            }
+        }
         prefetch_batches.clear();
         prefetch_stats.issued += prefetch_fills.size();
         prefetch_stats.bytes  += bytes;
@@ -1601,26 +1677,88 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    // the device whose prefetch stream uploads the experts of target_layer, -1 if it is not prefetched
+    int32_t prefetch_device_of(int32_t target_layer) const {
+        if (target_layer < 0 || (size_t) target_layer >= layers.size() || layers[target_layer].ig < 0) {
+            return -1;
+        }
+        const group & g = groups[layers[layers[target_layer].canon].ig];
+        return g.lru.prefetched.empty() ? -1 : g.id;
+    }
+
+    // LLAMA_MOE_CACHE_PREFETCH_INFLIGHT: uploads the current issue call may still add on device dev (SIZE_MAX without a
+    // cap); its stream is asked for its queued experts once per issue call (begin_issue resets that)
+    void begin_issue() {
+        std::fill(inflight_room.begin(), inflight_room.end(), -1);
+    }
+    size_t inflight_left(int32_t dev) {
+        if (prefetch_inflight == 0 || dev < 0) {
+            return SIZE_MAX;
+        }
+        int64_t & room = inflight_room[dev];
+        if (room < 0) {
+            const int64_t t0 = ggml_time_us();
+            size_t nq = 0;
+            const size_t pend = devices[dev].inflight.pending([&](const std::shared_ptr<moe_cache_prefetch_batch> & b) {
+                return event_query(b->event.get()) != 0; // 1: completed, -1: error, not waited on
+            }, &nq);
+            prefetch_stats.inflight_query_us    += ggml_time_us() - t0;
+            prefetch_stats.inflight_queries     += nq;
+            prefetch_stats.inflight_issues      += 1;
+            prefetch_stats.inflight_pending_sum += pend;
+            prefetch_stats.inflight_full        += pend >= prefetch_inflight ? 1 : 0;
+            room = (int64_t) llama_moe_inflight_cap(SIZE_MAX, prefetch_inflight, pend);
+        }
+        return (size_t) room;
+    }
+
+    // after one hint's issue under the budget (left) and the in-flight room of its device: charge both, and count a cut
+    // (cut_budget / cut_inflight: this issue call had one). Returns true if the hint was cut.
+    bool charge_issue(int32_t dev, size_t room, size_t n_up, bool cut, size_t & left, bool & cut_budget, bool & cut_inflight,
+            bool unstarted, bool first_issue) {
+        if (prefetch_budget > 0) {
+            left -= std::min(left, n_up);
+        }
+        if (prefetch_inflight > 0 && dev >= 0) {
+            inflight_room[dev] -= (int64_t) std::min(room, n_up);
+        }
+        if (!cut) {
+            return false;
+        }
+        // the cap passed was min(budget left, room): the smaller one cut it (a tie counts as the in-flight cap's)
+        const bool by_inflight = prefetch_inflight > 0 && room <= (prefetch_budget > 0 ? left + n_up : SIZE_MAX);
+        if (by_inflight) {
+            prefetch_stats.inflight_carried++;
+            prefetch_stats.inflight_unstarted += unstarted && first_issue ? 1 : 0;
+            cut_inflight = true;
+        } else {
+            prefetch_stats.budget_carried++;
+            prefetch_stats.budget_unstarted += unstarted && first_issue ? 1 : 0;
+            cut_budget = true;
+        }
+        return true;
+    }
+
     void issue_live_prefetch(const group & current_group, int32_t current_layer, int32_t cur_pos, int32_t cur_visit, int64_t now_us) {
         live_queue.collect_to_issue(cur_pos, cur_visit, now_us, live_issued);
         clock_issue_pos   = cur_pos;
         clock_issue_visit = cur_visit;
         clock_pumped      = current_layer < 0; // pump_live_prefetch, at the sampling hook
+        begin_issue();
+        const bool limited = prefetch_budget > 0 || prefetch_inflight > 0;
         size_t left = prefetch_budget > 0 ? prefetch_budget : SIZE_MAX;
-        bool   any_cut = false;
+        bool   cut_budget = false, cut_inflight = false;
         for (const auto & item : live_issued) {
             size_t n_up = 0;
             bool   cut  = false;
+            const int32_t dev  = prefetch_inflight > 0 ? prefetch_device_of(item.target_slot) : -1;
+            const size_t  room = inflight_left(dev);
             const bool ok = issue_hint_upload(current_group, current_layer, item.target_slot, item.ids, prefetch_lookup + item.lead,
-                        item.pos, item.visit, (int32_t) item.lead, left, &n_up, &cut);
-            if (ok && prefetch_budget > 0) {
-                left -= std::min(left, n_up);
-                if (cut) {
-                    const bool unstarted = n_up == 0;
+                        item.pos, item.visit, (int32_t) item.lead, std::min(left, room), &n_up, &cut);
+            if (ok && limited) {
+                const bool unstarted = n_up == 0;
+                if (charge_issue(dev, room, n_up, cut, left, cut_budget, cut_inflight, unstarted, item.first_issue)) {
                     live_queue.carry(item, unstarted);
-                    prefetch_stats.budget_carried++;
-                    prefetch_stats.budget_unstarted += unstarted && item.first_issue ? 1 : 0;
-                    any_cut = true;
                 }
             }
             if (!ok) {
@@ -1630,9 +1768,8 @@ struct llama_moe_cache::impl {
                 return;
             }
         }
-        if (any_cut) {
-            prefetch_stats.budget_cut_lookups++;
-        }
+        prefetch_stats.budget_cut_lookups   += cut_budget   ? 1 : 0;
+        prefetch_stats.inflight_cut_lookups += cut_inflight ? 1 : 0;
     }
 
     // LLAMA_MOE_CACHE_CLOCK=1|2, LLAMA_MOE_CACHE_CLOCK_DUMP=<path> (implies 1), LLAMA_MOE_CACHE_CLOCK_MARKS=<n>
@@ -1744,32 +1881,31 @@ struct llama_moe_cache::impl {
         clock_issue_pos   = ubatch_info.pos;
         clock_issue_visit = clock_visit;
         clock_pumped      = false;
+        begin_issue();
+        const bool limited = prefetch_budget > 0 || prefetch_inflight > 0;
         size_t left = prefetch_budget > 0 ? prefetch_budget : SIZE_MAX;
-        bool   any_cut = false;
+        bool   cut_budget = false, cut_inflight = false;
         for (size_t i = 0; i < hints.size(); ++i) {
             const moe_cache_hint & hint = hints[i];
             size_t n_up = 0;
             bool   cut  = false;
+            const int32_t dev  = prefetch_inflight > 0 ? prefetch_device_of(hint.layer) : -1;
+            const size_t  room = inflight_left(dev);
             // the replay's target is i + 1 lookups ahead (its visit and token follow from the lookup order); a hint cut
-            // by the budget is issued again at the next lookup, as every lookup issues its whole lead window
+            // by the budget or the in-flight cap is issued again at the next lookup, as every lookup issues its whole
+            // lead window
             const bool ok = issue_hint_upload(current_group, current_layer, hint.layer, hint.ids, prefetch_lookup + i + 1,
-                        -1, -1, (int32_t) (i + 1), left, &n_up, &cut);
-            if (ok && prefetch_budget > 0) {
-                left -= std::min(left, n_up);
-                if (cut) {
-                    prefetch_stats.budget_carried++;
-                    prefetch_stats.budget_unstarted += n_up == 0 ? 1 : 0;
-                    any_cut = true;
-                }
+                        -1, -1, (int32_t) (i + 1), std::min(left, room), &n_up, &cut);
+            if (ok && limited) {
+                charge_issue(dev, room, n_up, cut, left, cut_budget, cut_inflight, n_up == 0, true);
             }
             if (!ok) {
                 stop_prefetch("CUDA event unavailable");
                 return;
             }
         }
-        if (any_cut) {
-            prefetch_stats.budget_cut_lookups++;
-        }
+        prefetch_stats.budget_cut_lookups   += cut_budget   ? 1 : 0;
+        prefetch_stats.inflight_cut_lookups += cut_inflight ? 1 : 0;
     }
 
     void write_trace(int32_t il, int32_t n_used) {
@@ -2009,6 +2145,13 @@ struct llama_moe_cache::impl {
         if (clock_lookup >= 0) {
             clock_cpu.demand_upload = ggml_time_us() - t_up0;
         }
+        // LLAMA_MOE_CACHE_PREFETCH_GATE: this lookup's prefetch uploads (issued below) wait for its demand uploads
+        gate_armed = false;
+        if (prefetch_gate && !fills.empty() && prefetch_mode != prefetch_mode_t::NONE && devices[g.id].demand_done) {
+            ggml_backend_event_record(devices[g.id].demand_done.get(), backend);
+            gate_armed = true;
+            prefetch_stats.gate_records++;
+        }
 
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
         st.hits   += n_hit;
@@ -2040,6 +2183,7 @@ struct llama_moe_cache::impl {
             }
             prefetch_lookup++;
         }
+        gate_armed = false; // a later lookup's or the pump's uploads do not wait on this one's demand uploads
         if (clock_lookup >= 0) {
             const int64_t t_end = ggml_time_us();
             clock_cpu.issue      = t_end - t_iss0;
@@ -2090,6 +2234,17 @@ struct llama_moe_cache::impl {
             if (prefetch_budget > 0) {
                 LLAMA_LOG_INFO("llama_moe_cache: prefetch budget = %zu uploads per lookup: cut at %zu lookups, %zu hints carried (%zu not started)\n",
                     prefetch_budget, prefetch_stats.budget_cut_lookups, prefetch_stats.budget_carried, prefetch_stats.budget_unstarted);
+            }
+            if (prefetch_inflight > 0) {
+                const size_t n = prefetch_stats.inflight_issues;
+                LLAMA_LOG_INFO("llama_moe_cache: prefetch inflight = %zu: cut at %zu lookups, %zu hints carried (%zu not started), pending at issue = %.3f experts (mean of %zu issues, %zu full), event queries = %zu (%.3f ms)\n",
+                    prefetch_inflight, prefetch_stats.inflight_cut_lookups, prefetch_stats.inflight_carried,
+                    prefetch_stats.inflight_unstarted, n > 0 ? (double) prefetch_stats.inflight_pending_sum / n : 0.0, n,
+                    prefetch_stats.inflight_full, prefetch_stats.inflight_queries, prefetch_stats.inflight_query_us / 1000.0);
+            }
+            if (prefetch_gate) {
+                LLAMA_LOG_INFO("llama_moe_cache: prefetch gate: demand records = %zu, gate waits = %zu\n",
+                    prefetch_stats.gate_records, prefetch_stats.gate_waits);
             }
             for (const device & d : devices) {
                 if (d.event_pool) {

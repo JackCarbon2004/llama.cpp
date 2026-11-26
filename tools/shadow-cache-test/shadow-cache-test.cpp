@@ -1,5 +1,6 @@
 #include "llama-moe-cache.h"
 #include "llama-moe-clock.h"
+#include "llama-moe-inflight.h"
 #include "llama-shadow.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -145,6 +146,91 @@ bool test_budget_carry() {
     // not carried: issued once, not again
     q.collect_to_issue(10, 3, 3500, issued);
     CHECK(issued.empty());
+    return true;
+}
+
+// LLAMA_MOE_CACHE_PREFETCH_INFLIGHT: the queued experts of a FIFO stream, asked newest -> oldest
+bool test_inflight_fifo() {
+    llama_moe_inflight_fifo<int> f;
+    std::vector<bool> done(4, false); // what each batch's event query would say
+    auto q = [&](int id) { return (bool) done[id]; };
+    CHECK(f.pending(q) == 0 && f.size() == 0);
+    f.push(0, 3);
+    f.push(1, 2);
+    f.push(2, 1);
+    size_t nq = 0;
+    CHECK(f.pending(q, &nq) == 6 && nq == 3 && f.size() == 3); // nothing done: every batch asked
+    done[0] = true;
+    nq = 0;
+    CHECK(f.pending(q, &nq) == 3 && nq == 3 && f.size() == 2); // 2 and 1 queued; 0 found done and dropped
+    done[1] = true;
+    f.push(3, 4);
+    nq = 0;
+    CHECK(f.pending(q, &nq) == 5 && nq == 3 && f.size() == 2); // 3 and 2 queued; stops at 1
+    done[2] = true;
+    done[3] = true;
+    nq = 0;
+    CHECK(f.pending(q, &nq) == 0 && nq == 1 && f.size() == 0); // the newest is done, so all are: one query
+    return true;
+}
+
+bool test_inflight_cap() {
+    CHECK(llama_moe_inflight_cap(SIZE_MAX, 0, 7) == SIZE_MAX); // no cap, no budget
+    CHECK(llama_moe_inflight_cap(4, 0, 7) == 4);               // the budget alone
+    CHECK(llama_moe_inflight_cap(SIZE_MAX, 1, 0) == 1);
+    CHECK(llama_moe_inflight_cap(SIZE_MAX, 1, 1) == 0);
+    CHECK(llama_moe_inflight_cap(SIZE_MAX, 2, 9) == 0);        // over the cap: nothing, never negative
+    CHECK(llama_moe_inflight_cap(3, 4, 0) == 3);               // the budget is the smaller
+    CHECK(llama_moe_inflight_cap(3, 4, 2) == 2);
+    return true;
+}
+
+// issue_live_prefetch's loop under LLAMA_MOE_CACHE_PREFETCH_INFLIGHT=1: the room is asked once per issue call, each
+// hint (earliest target first) takes what is left, and a cut hint is carried to the next lookup
+bool test_inflight_carry() {
+    llama_moe_hint_queue q(make_cfg(/*lead=*/4));
+    for (int32_t v = 1; v <= 3; ++v) {
+        CHECK(q.submit(make_hint(1, 10, v, 1, { v, v + 8 })));
+    }
+    llama_moe_inflight_fifo<int> fifo;
+    std::vector<bool> done;          // per fake batch
+    std::map<int32_t, size_t> got;   // experts of each visit's hint uploaded so far
+    std::vector<llama_moe_hint_queue::issued_hint> issued;
+    const size_t K = 1;
+    auto issue = [&](int32_t visit, int64_t now) {
+        q.drain(1, 10, visit, (int32_t) kSched8[visit], now);
+        q.collect_to_issue(10, visit, now, issued);
+        size_t room = llama_moe_inflight_cap(SIZE_MAX, K, fifo.pending([&](int id) { return (bool) done[id]; }));
+        std::map<int32_t, size_t> up;
+        for (const auto & it : issued) {
+            const size_t need = it.ids.size() - got[it.visit];
+            const size_t n_up = std::min(room, need);
+            room -= n_up;
+            got[it.visit] += n_up;
+            up[it.visit] = n_up;
+            if (n_up > 0) {
+                fifo.push((int) done.size(), n_up);
+                done.push_back(false);
+            }
+            if (n_up < need) {
+                q.carry(it, n_up == 0);
+            }
+        }
+        return up;
+    };
+    auto up = issue(0, 2000);  // nothing queued: room 1, visit 1 gets one expert, 2 and 3 none
+    CHECK(issued.size() == 3);
+    CHECK(up[1] == 1 && up[2] == 0 && up[3] == 0);
+    CHECK(fifo.size() == 1);
+    up = issue(1, 2500);       // visit 1 is due (its second expert is left to demand); the batch is still queued: room 0
+    CHECK(issued.size() == 2 && issued[0].visit == 2 && issued[1].visit == 3);
+    CHECK(up[2] == 0 && up[3] == 0);
+    done[0] = true;
+    up = issue(2, 3000);       // the batch completed: room 1, and visit 3 (2 is due) gets one
+    CHECK(issued.size() == 1 && issued[0].visit == 3 && up[3] == 1);
+    CHECK(fifo.size() == 1);
+    const auto st = q.stats();
+    CHECK(st.missed_deadline_by_visit[2] == 1); // visit 2 never started before its lookup
     return true;
 }
 
@@ -1215,6 +1301,9 @@ int main(int argc, char ** argv) {
     run_test("budget_carry",                   test_budget_carry());
     run_test("clock_timeline",                 test_clock_timeline());
     run_test("clock_full",                     test_clock_full());
+    run_test("inflight_fifo",                  test_inflight_fifo());
+    run_test("inflight_cap",                   test_inflight_cap());
+    run_test("inflight_carry",                 test_inflight_carry());
     run_test("sparse_gaps_no_compression",     test_sparse_gaps_no_compression());
     run_test("validation_alias_and_empty",     test_validation_alias_and_empty_hints());
     run_test("supersede_and_passed_retire",    test_supersede_and_passed_retirement());
