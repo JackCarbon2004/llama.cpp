@@ -186,6 +186,12 @@ struct llama_context::shadow_controller {
                 ctrl->calib    = llama_shadow_calib::load(calib_env);
                 sp.topk_logits = ctrl->calib->kind == llama_shadow_calib::score_kind::logit;
             }
+            // default gate (0016): 0.5 on calibrated P(selected), the 4090's best live arm with the in-flight cap (+7.2%
+            // vs +6.2% at 0.6667; results/llamacpp/live_inflight_4090). Uncalibrated scores keep no gate (0).
+            if (const char * g = getenv("LLAMA_SHADOW_GATE"); !(g && *g) && ctrl->calib) {
+                ctrl->gate = 0.5f;
+                LLAMA_LOG_INFO("llama_shadow: gate = 0.5 on calibrated P(selected) (default; LLAMA_SHADOW_GATE to change)\n");
+            }
 
             ctrl->shadow = llama_shadow::create(ctrl->gguf_path, sp);
             auto * sh = ctrl->shadow.get();

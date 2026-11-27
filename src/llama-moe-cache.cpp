@@ -944,7 +944,8 @@ struct llama_moe_cache::impl {
     size_t prefetch_budget = 0;
     // LLAMA_MOE_CACHE_PREFETCH_INFLIGHT=<K>: at each issue (lookup or pump call), at most K - (experts still queued on
     // the device's prefetch stream) uploads are added, earliest target first; the rest are carried (live) or issued
-    // again (replay) like the budget's. Needs 0013's event query. 0 (default): no cap
+    // again (replay) like the budget's. Needs 0013's event query. 0: no cap. Default (0016): 1 for live prefetch (the
+    // shadow's hints), 0 for replay
     size_t prefetch_inflight = 0;
     ggml_backend_cuda_event_query_t event_query = nullptr;
     std::vector<int64_t> inflight_room; // per device, for the current issue call: uploads left under the cap, -1 = not asked
@@ -1346,7 +1347,7 @@ struct llama_moe_cache::impl {
         return true;
     }
 
-    bool init_prefetch_uploader(bool no_alloc, size_t lead_override = 0) {
+    bool init_prefetch_uploader(bool no_alloc, size_t lead_override = 0, bool live = false) {
         if (no_alloc) {
             return false;
         }
@@ -1384,6 +1385,12 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+        // live default (0016): a cap of 1 took the 4090's live gain from +2.2% to +6.2% at the same gate, and replay's
+        // from +10.0% to +13.1% (results/llamacpp/live_inflight_4090); replay keeps no cap unless asked, so its arms
+        // stay comparable with earlier runs
+        const bool inflight_default = live;
+        prefetch_inflight = inflight_default ? 1 : 0;
+        bool inflight_set = false;
         if (const char * pk = getenv("LLAMA_MOE_CACHE_PREFETCH_INFLIGHT"); pk && *pk) {
             char * end = nullptr;
             const long value = std::strtol(pk, &end, 10);
@@ -1391,6 +1398,7 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_WARN("llama_moe_cache: LLAMA_MOE_CACHE_PREFETCH_INFLIGHT must be >= 0; ignored\n");
             } else {
                 prefetch_inflight = (size_t) value;
+                inflight_set = true;
             }
         }
         if (const char * pg = getenv("LLAMA_MOE_CACHE_PREFETCH_GATE"); pg && *pg) {
@@ -1431,8 +1439,11 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_WARN("llama_moe_cache: LLAMA_MOE_CACHE_PREFETCH_INFLIGHT ignored (no CUDA event query; needs 0013)\n");
                 prefetch_inflight = 0;
             } else {
-                LLAMA_LOG_INFO("llama_moe_cache: prefetch inflight = %zu experts queued on the prefetch stream at most\n", prefetch_inflight);
+                LLAMA_LOG_INFO("llama_moe_cache: prefetch inflight = %zu experts queued on the prefetch stream at most%s\n",
+                    prefetch_inflight, inflight_set ? "" : " (live default; LLAMA_MOE_CACHE_PREFETCH_INFLIGHT=0 for no cap)");
             }
+        } else if (inflight_default) {
+            LLAMA_LOG_INFO("llama_moe_cache: prefetch inflight = 0 (no cap, set by LLAMA_MOE_CACHE_PREFETCH_INFLIGHT; live default is 1)\n");
         }
         if (prefetch_gate) {
             if (std::any_of(devices.begin(), devices.end(), [](const device & d) { return d.prefetch_backend && !d.demand_done; })) {
@@ -1517,7 +1528,7 @@ struct llama_moe_cache::impl {
                 return false;
             }
         }
-        if (!init_prefetch_uploader(no_alloc_, cfg.lead)) {
+        if (!init_prefetch_uploader(no_alloc_, cfg.lead, /*live =*/ true)) {
             return false;
         }
         llama_moe_hint_queue_config resolved = cfg;
