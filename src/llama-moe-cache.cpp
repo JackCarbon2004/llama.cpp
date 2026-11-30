@@ -915,6 +915,11 @@ struct llama_moe_cache::impl {
     std::unordered_map<const ggml_tensor *, binding> bindings; // host experts -> cached experts
     std::unordered_map<const ggml_tensor *, std::pair<int32_t, bool>> layer_of; // slot map -> layer, and if the graph that looks it up has a CPU part
 
+    // 0025: device copies of the expert biases of the cached layers (gpt-oss), see init_device_biases
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> bias_copies; // host expert bias -> its copy on the layer's device
+    std::vector<ggml_context_ptr>        bias_ctxs;
+    std::vector<ggml_backend_buffer_ptr> bias_bufs;
+
     std::vector<int32_t> ids;
     std::vector<moe_cache_lru::fill> fills;
     std::vector<moe_cache_lru::fill> cpu;
@@ -1256,6 +1261,8 @@ struct llama_moe_cache::impl {
                 }
             }
         }
+
+        init_device_biases(model, no_alloc);
 
         if (prefetch_path) {
             init_prefetch_replay(prefetch_path, no_alloc);
@@ -1982,6 +1989,86 @@ struct llama_moe_cache::impl {
         return it != bindings.end() ? it->second.cached : nullptr;
     }
 
+    // 0025: the expert biases of a cached layer (gpt-oss: gate, up and down, F32 [n_ff, n_expert] each) stay where the
+    // model put them, which is host memory with --cpu-moe. Their ADD_ID ops then go to the CPU for small batches, so every
+    // decode layer makes three CPU round trips, and each hands its result back with a synchronous upload from the pinned
+    // CPU compute buffer (ggml_backend_tensor_copy on cudaStreamPerThread). That upload waits behind an in-flight prefetch
+    // copy, so a layer step that overlaps a prefetch ends ~0.16 ms after the copy (the 0020 clock pod, 2026-11-30). The
+    // cache keeps a device copy of them (~159 MiB for gpt-oss-120b), and the graph reads it with the cached experts, so
+    // the ADD_IDs stay on the GPU and a decode layer has no CPU split. LLAMA_MOE_CACHE_HOST_BIAS=1 keeps the host biases
+    // (the graph before 0025).
+    void init_device_biases(const llama_model & model, bool no_alloc) {
+        const char * env = getenv("LLAMA_MOE_CACHE_HOST_BIAS");
+        const bool keep_host = env && *env && std::atoi(env) != 0;
+        std::vector<std::vector<ggml_tensor *>> per_dev(devices.size());
+        size_t n_found = 0;
+        size_t bytes   = 0;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            const layer & l = layers[il];
+            if (l.ig < 0 || il >= model.layers.size()) {
+                continue;
+            }
+            const llama_layer & ml = model.layers[il];
+            for (ggml_tensor * b : { ml.ffn_gate_exps_b, ml.ffn_up_exps_b, ml.ffn_down_exps_b, ml.ffn_gate_up_exps_b }) {
+                if (b == nullptr || !llama_moe_cache_is_host_weight(b)) {
+                    continue;
+                }
+                auto & v = per_dev[groups[l.ig].id];
+                if (std::find(v.begin(), v.end(), b) == v.end()) {
+                    v.push_back(b);
+                    n_found++;
+                    bytes += ggml_nbytes(b);
+                }
+            }
+        }
+        if (n_found == 0) {
+            return;
+        }
+        if (keep_host) {
+            LLAMA_LOG_INFO("llama_moe_cache: expert biases: %zu tensors (%.2f MiB) kept in host memory (LLAMA_MOE_CACHE_HOST_BIAS=1)\n",
+                n_found, bytes/1024.0/1024.0);
+            return;
+        }
+        bias_ctxs.resize(devices.size());
+        bias_bufs.resize(devices.size());
+        for (size_t id = 0; id < devices.size(); ++id) {
+            if (per_dev[id].empty()) {
+                continue;
+            }
+            ggml_init_params params = {
+                /*.mem_size   =*/ per_dev[id].size()*ggml_tensor_overhead(),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            bias_ctxs[id].reset(ggml_init(params));
+            if (!bias_ctxs[id]) {
+                throw std::runtime_error("failed to create the MoE cache bias context");
+            }
+            for (ggml_tensor * b : per_dev[id]) {
+                ggml_tensor * c = ggml_dup_tensor(bias_ctxs[id].get(), b);
+                ggml_format_name(c, "moe_cache.%s", b->name);
+                bias_copies[b] = c;
+            }
+            bias_bufs[id] = llama_memory_bufs::alloc_buf(bias_ctxs[id].get(), devices[id].buft, no_alloc, "MoE cache biases");
+            // as weights: the scheduler runs the ops that read them on their device
+            ggml_backend_buffer_set_usage(bias_bufs[id].get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            if (!no_alloc) {
+                for (ggml_tensor * b : per_dev[id]) {
+                    if (b->data != nullptr) {
+                        ggml_backend_tensor_set(bias_copies[b], b->data, 0, ggml_nbytes(b));
+                    }
+                }
+            }
+        }
+        LLAMA_LOG_INFO("llama_moe_cache: expert biases: %zu tensors (%.2f MiB) copied to the device, their ADD_IDs run there "
+            "(LLAMA_MOE_CACHE_HOST_BIAS=1 keeps them in host memory)\n", n_found, bytes/1024.0/1024.0);
+    }
+
+    ggml_tensor * get_bias(const ggml_tensor * b) const {
+        const auto it = bias_copies.find(b);
+        return it != bias_copies.end() ? it->second : nullptr;
+    }
+
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
         const auto it = bindings.find(w);
         if (it == bindings.end()) {
@@ -2328,6 +2415,10 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
     return pimpl->get_experts(w);
 }
 
+ggml_tensor * llama_moe_cache::get_bias(const ggml_tensor * b) const {
+    return pimpl->get_bias(b);
+}
+
 llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const {
     const int32_t il = layer.il;
     ggml_context * ctx0 = g.ctx0;
@@ -2479,6 +2570,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
     }
     if (pimpl->buf_host) {
         res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size;
+    }
+    for (const auto & b : pimpl->bias_bufs) {
+        if (b) {
+            res[ggml_backend_buffer_get_type(b.get())] += ggml_backend_buffer_get_size(b.get());
+        }
     }
     return res;
 }

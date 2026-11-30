@@ -2545,6 +2545,12 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     // the experts selected by mm_ids, up to the down projection, from the MoE cache if cached
     // ids are the selected experts, for the biases and scales
+    // 0025: with the cached experts, an expert bias is read from its device copy in the MoE cache, if it keeps one, so its
+    // ADD_ID stays on the device (the CPU part of the misses, cached = false, keeps the host bias)
+    auto exps_b = [&](ggml_tensor * b, bool cached) -> ggml_tensor * {
+        ggml_tensor * d = b != nullptr && cached && moe_cache != nullptr ? moe_cache->get_bias(b) : nullptr;
+        return d != nullptr ? d : b;
+    };
     auto build_experts = [&](ggml_tensor * cur, ggml_tensor * ids, ggml_tensor * mm_ids, bool cached) {
         ggml_tensor * up = nullptr;
 
@@ -2554,7 +2560,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cb(gate_up, "ffn_moe_gate_up", il);
 
             if (gate_up_exps_b) {
-                gate_up = ggml_add_id(ctx0, gate_up, gate_up_exps_b, ids);
+                gate_up = ggml_add_id(ctx0, gate_up, exps_b(gate_up_exps_b, cached), ids);
                 cb(gate_up, "ffn_moe_gate_up_biased", il);
             }
 
@@ -2569,7 +2575,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             cb(up, "ffn_moe_up", il);
 
             if (up_exps_b) {
-                up = ggml_add_id(ctx0, up, up_exps_b, ids);
+                up = ggml_add_id(ctx0, up, exps_b(up_exps_b, cached), ids);
                 cb(up, "ffn_moe_up_biased", il);
             }
 
@@ -2581,7 +2587,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
             }
 
             if (gate_exps_b) {
-                cur = ggml_add_id(ctx0, cur, gate_exps_b, ids);
+                cur = ggml_add_id(ctx0, cur, exps_b(gate_exps_b, cached), ids);
                 cb(cur, "ffn_moe_gate_biased", il);
             }
         }
@@ -2702,7 +2708,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 }, &build_experts);
 
     if (down_exps_b) {
-        experts = ggml_add_id(ctx0, experts, down_exps_b, selected_experts);
+        experts = ggml_add_id(ctx0, experts, exps_b(down_exps_b, true), selected_experts);
         cb(experts, "ffn_moe_down_biased", il);
     }
 

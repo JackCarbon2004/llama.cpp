@@ -192,6 +192,9 @@ public:
     // the experts of w in the cache, nullptr if w is not cached
     ggml_tensor * get_experts(const ggml_tensor * w) const;
 
+    // the device copy of the expert bias b of a cached layer, nullptr if there is none (0025, LLAMA_MOE_CACHE_HOST_BIAS)
+    ggml_tensor * get_bias(const ggml_tensor * b) const;
+
     // the graph of a MoE layer, built by llm_graph_context::build_moe_ffn in two steps:
 
     // 1. the lookup of the selected experts in the cache, built after the expert input and before the expert matmuls
