@@ -1,4 +1,5 @@
 #include "llama-moe-cache.h"
+#include "llama-moe-clock.h"
 
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -13,6 +14,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -20,9 +23,48 @@
 
 namespace {
 
+// LLAMA_MOE_CACHE_EVENT_POOL=1: upload events are recycled instead of created and destroyed for every batch. Safe because
+// a stream wait captures the event's most recent record when it is queued, and a batch's event is only synchronized
+// through the batch, which returns it to the pool when its last slot lets go of it.
+struct moe_cache_event_pool {
+    std::mutex                        mtx;
+    std::vector<ggml_backend_event_t> free_events;
+    size_t                            created = 0;
+    size_t                            reused  = 0;
+    ~moe_cache_event_pool() {
+        for (ggml_backend_event_t ev : free_events) {
+            ggml_backend_event_free(ev);
+        }
+    }
+    ggml_backend_event_t get(ggml_backend_dev_t dev) {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (!free_events.empty()) {
+                ggml_backend_event_t ev = free_events.back();
+                free_events.pop_back();
+                reused++;
+                return ev;
+            }
+            created++;
+        }
+        return ggml_backend_event_new(dev);
+    }
+    void put(ggml_backend_event_t ev) {
+        std::lock_guard<std::mutex> lk(mtx);
+        free_events.push_back(ev);
+    }
+};
+
 struct moe_cache_prefetch_batch {
     ggml_backend_event_ptr event;
     bool joined = false; // the compute stream has a dependency on this upload
+    int32_t clock_id = -1; // LLAMA_MOE_CACHE_CLOCK: the batch's record
+    std::shared_ptr<moe_cache_event_pool> pool; // set: the event goes back to this pool
+    ~moe_cache_prefetch_batch() {
+        if (pool && event) {
+            pool->put(event.release());
+        }
+    }
 };
 
 struct moe_cache_prefetch_slot {
@@ -39,6 +81,10 @@ struct moe_cache_prefetch_stats {
     size_t  demand_evictions   = 0;
     size_t  prefetch_evictions = 0;
     int64_t sync_wait_us       = 0;
+    // LLAMA_MOE_CACHE_CLOCK: the clock and the current lookup's record, if set; each join is reported just before its
+    // wait (llama_moe_clock::lookup_join: 0 = a hit, 1 = demand reuses a reserved slot, 2 = an expired one)
+    llama_moe_clock * clock        = nullptr;
+    int32_t           clock_lookup = -1;
 };
 
 struct moe_cache_hint {
@@ -221,6 +267,9 @@ struct moe_cache_lru {
         }
         auto & batch = prefetched[s].batch;
         if (!batch->joined) {
+            if (stats.clock && batch->clock_id >= 0) {
+                stats.clock->lookup_join(stats.clock_lookup, batch->clock_id, 0);
+            }
             ggml_backend_event_wait(backend, batch->event.get());
             batch->joined = true;
             stats.waits++;
@@ -334,6 +383,9 @@ struct moe_cache_lru {
                 s = victim(il, UINT64_MAX);
                 GGML_ASSERT(s >= 0 && prefetched[s].batch);
                 auto & batch = prefetched[s].batch;
+                if (stats.clock && batch->clock_id >= 0 && !batch->joined) {
+                    stats.clock->lookup_join(stats.clock_lookup, batch->clock_id, 1);
+                }
                 const int64_t t0 = ggml_time_us();
                 ggml_backend_event_synchronize(batch->event.get());
                 stats.sync_wait_us += ggml_time_us() - t0;
@@ -343,6 +395,9 @@ struct moe_cache_lru {
             if (!prefetched.empty() && prefetched[s].batch) {
                 auto & batch = prefetched[s].batch;
                 if (!batch->joined) {
+                    if (stats.clock && batch->clock_id >= 0) {
+                        stats.clock->lookup_join(stats.clock_lookup, batch->clock_id, 2);
+                    }
                     ggml_backend_event_wait(backend, batch->event.get());
                     batch->joined = true;
                     stats.reuse_waits++;
@@ -615,6 +670,43 @@ void llama_moe_hint_queue::drain(uint64_t epoch, int32_t cur_pos, int32_t cur_vi
     }
 }
 
+void llama_moe_hint_queue::ingest(uint64_t epoch, int32_t cur_pos, int32_t cur_visit) {
+    const int32_t n_vis = (int32_t) cfg_.schedule_target_slot.size();
+    if (n_vis <= 0 || cur_pos < 0 || cur_visit < 0 || cur_visit >= n_vis) {
+        return;
+    }
+    std::vector<llama_moe_hint> drained;
+    uint64_t cur_active_epoch = 0;
+    {
+        std::lock_guard<std::mutex> lock(mtx_);
+        cur_active_epoch = active_epoch_;
+        drained.swap(inbox_);
+    }
+    const int64_t cur_ord = (int64_t) cur_pos * n_vis + cur_visit;
+    for (auto & h : drained) {
+        if (h.epoch != epoch || h.epoch != cur_active_epoch) {
+            sched_stats_.retired_epoch++;
+            continue;
+        }
+        const int64_t dest_ord = (int64_t) h.pos * n_vis + h.visit;
+        if (dest_ord <= cur_ord) {
+            sched_stats_.retired_late++;
+            continue;
+        }
+        auto it = timeline_.find(dest_ord);
+        if (it == timeline_.end()) {
+            timeline_entry entry;
+            entry.hint = std::move(h);
+            timeline_.emplace(dest_ord, std::move(entry));
+        } else if (h.generation > it->second.hint.generation) {
+            it->second.hint = std::move(h);
+            sched_stats_.superseded++;
+        } else {
+            sched_stats_.ignored_stale_gen++;
+        }
+    }
+}
+
 void llama_moe_hint_queue::collect_to_issue(int32_t cur_pos, int32_t cur_visit, int64_t now_us, std::vector<issued_hint> & out) {
     out.clear();
     const int32_t n_vis = (int32_t) cfg_.schedule_target_slot.size();
@@ -715,6 +807,7 @@ struct llama_moe_cache::impl {
         size_t buf_size = 0;
         ggml_backend_ptr prefetch_backend;
         ggml_backend_event_ptr prefetch_ready;
+        std::shared_ptr<moe_cache_event_pool> event_pool; // LLAMA_MOE_CACHE_EVENT_POOL / LLAMA_MOE_CACHE_EXPERT_EVENTS
     };
 
     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
@@ -796,11 +889,26 @@ struct llama_moe_cache::impl {
     bool prefetch_enabled = false;
     moe_cache_prefetch_stats prefetch_stats;
     std::vector<moe_cache_lru::fill> prefetch_fills;
+    // LLAMA_MOE_CACHE_EXPERT_EVENTS=1: one event per prefetched expert, uploaded in hint order (the shadow's descending
+    // score), so the target waits only for the expert it reads, not for the whole visit's batch. Implies the event pool.
+    bool expert_events = false;
+    std::vector<std::shared_ptr<moe_cache_prefetch_batch>> prefetch_batches;
+    std::vector<moe_cache_lru::fill> one_fill;
 
     llama_moe_hint_queue live_queue;
     llama_moe_cache_ubatch_info ubatch_info;
     std::vector<llama_moe_hint_queue::issued_hint> live_issued;
     mutable bool stats_logged = false;
+
+    // LLAMA_MOE_CACHE_CLOCK (llama-moe-clock.h): started at the first lookup, finished in log_stats
+    std::unique_ptr<llama_moe_clock> clock;
+    bool clock_tried = false;
+    llama_moe_clock_cpu clock_cpu; // the current lookup's CPU sections (issue_hint_upload adds to the issue parts)
+    uint64_t clock_epoch = 0;
+    int32_t  clock_pos   = INT32_MIN;
+    int32_t  clock_visit = -1;  // the current lookup's visit within its token
+    int32_t  clock_issue_pos = -1, clock_issue_visit = -1; // where the live prefetches being issued come from
+    bool     clock_pumped = false;
 
     // slot maps in host memory
     ggml_context_ptr ctx_host;
@@ -1210,12 +1318,26 @@ struct llama_moe_cache::impl {
             }
             d.prefetch_ready.reset(ggml_backend_event_new(dev));
             if (d.prefetch_ready) {
-                d.prefetch_backend.reset(ggml_backend_dev_init(dev, nullptr));
+                // LLAMA_PREFETCH_STREAM_PRIO=high|<int>: the expert uploads' stream priority (default: CUDA's lowest)
+                const char * uprio = getenv("LLAMA_PREFETCH_STREAM_PRIO");
+                const std::string uparams = uprio && *uprio ? std::string("stream_priority=") + uprio : std::string();
+                d.prefetch_backend.reset(ggml_backend_dev_init(dev, uparams.empty() ? nullptr : uparams.c_str()));
             }
         }
         if (std::none_of(devices.begin(), devices.end(), [](const device & d) { return bool(d.prefetch_backend); })) {
             LLAMA_LOG_WARN("llama_moe_cache: prefetch disabled (no CUDA cache device with events)\n");
             return false;
+        }
+        {
+            auto env_on = [](const char * name) { const char * v = getenv(name); return v && *v && std::atoi(v) != 0; };
+            expert_events = env_on("LLAMA_MOE_CACHE_EXPERT_EVENTS");
+            const bool pool = expert_events || env_on("LLAMA_MOE_CACHE_EVENT_POOL");
+            for (device & d : devices) {
+                if (pool && d.prefetch_backend) {
+                    d.event_pool = std::make_shared<moe_cache_event_pool>();
+                }
+            }
+            LLAMA_LOG_INFO("llama_moe_cache: upload events: pool = %d, per expert = %d\n", pool ? 1 : 0, expert_events ? 1 : 0);
         }
 
         bool pageable = false;
@@ -1304,8 +1426,10 @@ struct llama_moe_cache::impl {
         }
     }
 
+    // t_pos / t_visit / t_lead: the hint's target and lead (live hints), for LLAMA_MOE_CACHE_CLOCK only
     bool issue_hint_upload(const group & current_group, int32_t current_layer, int32_t target_layer,
-            const std::vector<int32_t> & hint_ids, uint64_t dest_lookup) {
+            const std::vector<int32_t> & hint_ids, uint64_t dest_lookup,
+            int32_t t_pos = -1, int32_t t_visit = -1, int32_t t_lead = -1) {
         if (target_layer < 0 || (size_t) target_layer >= layers.size() || layers[target_layer].ig < 0) {
             return true;
         }
@@ -1318,6 +1442,7 @@ struct llama_moe_cache::impl {
         }
 
         prefetch_fills.clear();
+        prefetch_batches.clear();
         std::shared_ptr<moe_cache_prefetch_batch> batch;
         for (int32_t e : hint_ids) {
             if (e < 0 || e >= g.lru.n_expert || g.lru.slot_map[il][e] < g.n_slots) {
@@ -1327,13 +1452,21 @@ struct llama_moe_cache::impl {
             if (s < 0) {
                 break;
             }
-            if (!batch) {
-                ggml_backend_event_ptr event(ggml_backend_event_new(ggml_backend_get_device(d.backend)));
+            if (!batch || expert_events) {
+                const int64_t t_ev = clock ? ggml_time_us() : 0;
+                const ggml_backend_dev_t dev = ggml_backend_get_device(d.backend);
+                ggml_backend_event_ptr event(d.event_pool ? d.event_pool->get(dev) : ggml_backend_event_new(dev));
                 if (!event) {
                     return false;
                 }
                 batch = std::make_shared<moe_cache_prefetch_batch>();
                 batch->event = std::move(event);
+                batch->pool  = d.event_pool;
+                prefetch_batches.push_back(batch);
+                if (clock) {
+                    clock_cpu.issue_event += ggml_time_us() - t_ev;
+                    clock_cpu.issued_batches++;
+                }
             }
             const float crf = g.lru.decayed_crf(il, g.lru.make_key(il, e));
             const int c = crf < 1.0f ? 0 : std::min(moe_cache_lru::n_class - 1, (int) std::log2(crf));
@@ -1349,14 +1482,54 @@ struct llama_moe_cache::impl {
         }
 
         // On another device, earlier graph splits can still read the bank.
+        const int64_t t_rd = clock ? ggml_time_us() : 0;
         if (current_group.id != g.id) {
             ggml_backend_event_record(d.prefetch_ready.get(), d.backend);
             ggml_backend_event_wait(d.prefetch_backend.get(), d.prefetch_ready.get());
         }
-        std::sort(prefetch_fills.begin(), prefetch_fills.end(),
-                [](const moe_cache_lru::fill & a, const moe_cache_lru::fill & b) { return a.expert < b.expert; });
-        const size_t bytes = upload(d.prefetch_backend.get(), l, g, prefetch_fills);
-        ggml_backend_event_record(batch->event.get(), d.prefetch_backend.get());
+        if (clock) {
+            clock_cpu.issue_record += ggml_time_us() - t_rd;
+        }
+        size_t bytes = 0;
+        ggml_backend_t copy_stream = d.prefetch_backend.get();
+        auto clock_begin = [&](moe_cache_prefetch_batch & b) {
+            if (clock) {
+                b.clock_id = clock->batch_begin(copy_stream, ggml_time_us(), t_pos, t_visit, target_layer, t_lead,
+                        clock_issue_pos, clock_issue_visit, clock_pumped);
+            }
+        };
+        auto clock_end = [&](const moe_cache_prefetch_batch & b, size_t n, size_t nb) {
+            if (clock && b.clock_id >= 0) {
+                clock->batch_end(b.clock_id, copy_stream, (int32_t) n, nb);
+            }
+        };
+        // the upload calls and the event record (with the clock's own marks, timed with the record) of one batch
+        auto upload_batch = [&](moe_cache_prefetch_batch & b, const std::vector<moe_cache_lru::fill> & f) {
+            const int64_t t0 = clock ? ggml_time_us() : 0;
+            clock_begin(b);
+            const int64_t t1 = clock ? ggml_time_us() : 0;
+            const size_t nb = upload(copy_stream, l, g, f);
+            const int64_t t2 = clock ? ggml_time_us() : 0;
+            ggml_backend_event_record(b.event.get(), copy_stream);
+            clock_end(b, f.size(), nb);
+            if (clock) {
+                clock_cpu.issue_upload += t2 - t1;
+                clock_cpu.issue_record += (t1 - t0) + (ggml_time_us() - t2);
+            }
+            return nb;
+        };
+        if (expert_events) {
+            // hint order, one upload and one event per expert
+            for (size_t i = 0; i < prefetch_fills.size(); ++i) {
+                one_fill.assign(1, prefetch_fills[i]);
+                bytes += upload_batch(*prefetch_batches[i], one_fill);
+            }
+        } else {
+            std::sort(prefetch_fills.begin(), prefetch_fills.end(),
+                    [](const moe_cache_lru::fill & a, const moe_cache_lru::fill & b) { return a.expert < b.expert; });
+            bytes = upload_batch(*batch, prefetch_fills);
+        }
+        prefetch_batches.clear();
         prefetch_stats.issued += prefetch_fills.size();
         prefetch_stats.bytes  += bytes;
         return true;
@@ -1364,14 +1537,67 @@ struct llama_moe_cache::impl {
 
     void issue_live_prefetch(const group & current_group, int32_t current_layer, int32_t cur_pos, int32_t cur_visit, int64_t now_us) {
         live_queue.collect_to_issue(cur_pos, cur_visit, now_us, live_issued);
+        clock_issue_pos   = cur_pos;
+        clock_issue_visit = cur_visit;
+        clock_pumped      = current_layer < 0; // pump_live_prefetch, at the sampling hook
         for (const auto & item : live_issued) {
-            if (!issue_hint_upload(current_group, current_layer, item.target_slot, item.ids, prefetch_lookup + item.lead)) {
+            if (!issue_hint_upload(current_group, current_layer, item.target_slot, item.ids, prefetch_lookup + item.lead,
+                        item.pos, item.visit, (int32_t) item.lead)) {
                 LLAMA_LOG_WARN("llama_moe_cache: live prefetch stopped at lookup %llu (CUDA event unavailable)\n",
                     (unsigned long long) prefetch_lookup);
                 prefetch_mode = prefetch_mode_t::NONE;
                 return;
             }
         }
+    }
+
+    // LLAMA_MOE_CACHE_CLOCK=1|2, LLAMA_MOE_CACHE_CLOCK_DUMP=<path> (implies 1), LLAMA_MOE_CACHE_CLOCK_MARKS=<n>
+    void start_clock(ggml_backend_t backend) {
+        const char * lv   = getenv("LLAMA_MOE_CACHE_CLOCK");
+        const char * path = getenv("LLAMA_MOE_CACHE_CLOCK_DUMP");
+        int level = lv && *lv ? std::atoi(lv) : 0;
+        if (level <= 0 && path && *path) {
+            level = 1;
+        }
+        if (level <= 0) {
+            return;
+        }
+        const char * mk = getenv("LLAMA_MOE_CACHE_CLOCK_MARKS");
+        const long long n_marks = mk && *mk ? std::atoll(mk) : 131072;
+        if (devices.size() != 1) {
+            LLAMA_LOG_WARN("llama_moe_cache: clock: off (%zu cache devices; one is supported)\n", devices.size());
+            return;
+        }
+        const int64_t t0 = ggml_time_us();
+        auto timer = llama_moe_clock_cuda_timer(ggml_backend_get_device(backend), (size_t) std::max(16LL, n_marks));
+        if (!timer) {
+            LLAMA_LOG_WARN("llama_moe_cache: clock: off (no CUDA timing events on this backend)\n");
+            return;
+        }
+        FILE * dump = nullptr;
+        if (path && *path) {
+            dump = std::fopen(path, "w");
+            if (!dump) {
+                LLAMA_LOG_WARN("llama_moe_cache: clock: cannot open the dump '%s'\n", path);
+            }
+        }
+        LLAMA_LOG_INFO("llama_moe_cache: clock: on, level = %d, marks = %zu (created in %.1f ms), dump = '%s'\n", level,
+                timer->capacity(), (ggml_time_us() - t0) / 1000.0, dump ? path : "");
+        clock = std::make_unique<llama_moe_clock>(std::move(timer), level, dump);
+    }
+
+    void finish_clock() const {
+        if (!clock || clock->finished()) {
+            return;
+        }
+        for (const device & d : devices) {
+            ggml_backend_synchronize(d.backend);
+            if (d.prefetch_backend) {
+                ggml_backend_synchronize(d.prefetch_backend.get());
+            }
+        }
+        clock->finish();
+        clock->log();
     }
 
     void stop_prefetch(const char * reason) {
@@ -1431,9 +1657,14 @@ struct llama_moe_cache::impl {
             stop_prefetch("end of MCT1 file");
             return;
         }
+        clock_issue_pos   = ubatch_info.pos;
+        clock_issue_visit = clock_visit;
+        clock_pumped      = false;
         for (size_t i = 0; i < hints.size(); ++i) {
             const moe_cache_hint & hint = hints[i];
-            if (!issue_hint_upload(current_group, current_layer, hint.layer, hint.ids, prefetch_lookup + i + 1)) {
+            // the replay's target is i + 1 lookups ahead (its visit and token follow from the lookup order)
+            if (!issue_hint_upload(current_group, current_layer, hint.layer, hint.ids, prefetch_lookup + i + 1,
+                        -1, -1, (int32_t) (i + 1))) {
                 stop_prefetch("CUDA event unavailable");
                 return;
             }
@@ -1581,9 +1812,43 @@ struct llama_moe_cache::impl {
 
         const int32_t n_used = (int32_t) sel->src[0]->ne[0];
 
+        // LLAMA_MOE_CACHE_CLOCK: R before the readback, L after it, while the compute stream is idle
+        int32_t clock_lookup = -1;
+        if (!clock_tried) {
+            clock_tried = true;
+            start_clock(backend);
+        }
+        if (clock) {
+            const int32_t n_tok = (int32_t) sel->src[0]->ne[1];
+            if (n_tok == 1 && ubatch_info.pos >= 0) {
+                if (ubatch_info.pos != clock_pos || ubatch_info.epoch != clock_epoch) {
+                    clock_pos   = ubatch_info.pos;
+                    clock_epoch = ubatch_info.epoch;
+                    clock_visit = 0;
+                } else {
+                    clock_visit++;
+                }
+            } else {
+                clock_pos   = INT32_MIN;
+                clock_visit = -1;
+            }
+            clock_lookup = clock->lookup_begin(backend, n_tok == 1 ? ubatch_info.pos : -1, clock_visit, il, n_tok);
+            clock_cpu = llama_moe_clock_cpu();
+        }
+        const int64_t t_rb = clock_lookup >= 0 ? ggml_time_us() : 0;
+
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
+
+        int64_t t_sync = 0;
+        if (clock_lookup >= 0) {
+            t_sync = ggml_time_us();
+            clock_cpu.readback = t_sync - t_rb;
+            clock->lookup_synced(clock_lookup, backend, t_sync);
+            prefetch_stats.clock        = clock.get();
+            prefetch_stats.clock_lookup = clock_lookup;
+        }
 
         if (trace != nullptr) {
             write_trace(il, n_used);
@@ -1615,9 +1880,16 @@ struct llama_moe_cache::impl {
         const bool prefetch_clock_active =
             (prefetch_mode == prefetch_mode_t::REPLAY && bool(prefetch_file)) ||
             (prefetch_mode == prefetch_mode_t::LIVE);
+        const int64_t t_plan0 = clock_lookup >= 0 ? ggml_time_us() : 0;
+        const int64_t sync0   = prefetch_stats.sync_wait_us;
         if (!g.lru.plan(ic, ids.data(), ids.size(), sel->src[0]->ne[1], n_used, n_zero, n_cpu, fills, cpu, n_hit, ic == il,
                 backend, prefetch_clock_active ? prefetch_lookup : UINT64_MAX, prefetch_stats)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+        }
+        if (clock_lookup >= 0) {
+            clock_cpu.plan       = ggml_time_us() - t_plan0;
+            clock_cpu.reuse_sync = prefetch_stats.sync_wait_us - sync0;
+            prefetch_stats.clock = nullptr;
         }
         if (has_cpu) {
             int32_t * cpu_map = (int32_t *) l.cpu_map->data;
@@ -1631,7 +1903,11 @@ struct llama_moe_cache::impl {
             }
         }
 
+        const int64_t t_up0 = clock_lookup >= 0 ? ggml_time_us() : 0;
         const size_t bytes = upload(backend, l, g, fills);
+        if (clock_lookup >= 0) {
+            clock_cpu.demand_upload = ggml_time_us() - t_up0;
+        }
 
         stats & st = ids.size() <= (size_t) 8*n_expert_used ? stats_small : stats_large;
         st.hits   += n_hit;
@@ -1644,7 +1920,15 @@ struct llama_moe_cache::impl {
         if (!g.lru.prefetched.empty()) {
             std::copy_n(g.lru.slot_map[ic], g.lru.n_expert, (int32_t *) map);
         }
+        const int64_t t_sm0 = clock_lookup >= 0 ? ggml_time_us() : 0;
         ggml_backend_tensor_set_async(backend, dst, map, 0, ggml_nbytes(l.slot_map));
+
+        int64_t t_iss0 = 0;
+        if (clock_lookup >= 0) {
+            t_iss0 = ggml_time_us();
+            clock_cpu.slot_map = t_iss0 - t_sm0;
+            clock->lookup_end(clock_lookup, backend, (int32_t) n_hit, (int32_t) (fills.size() + cpu.size()), bytes);
+        }
 
         if (prefetch_mode == prefetch_mode_t::REPLAY && prefetch_file) {
             issue_prefetch(g, ic);
@@ -1654,6 +1938,12 @@ struct llama_moe_cache::impl {
                 issue_live_prefetch(g, ic, ubatch_info.pos, live_visit, live_now_us);
             }
             prefetch_lookup++;
+        }
+        if (clock_lookup >= 0) {
+            const int64_t t_end = ggml_time_us();
+            clock_cpu.issue      = t_end - t_iss0;
+            clock_cpu.after_sync = t_end - t_sync;
+            clock->lookup_exit(clock_lookup, clock_cpu, t_end);
         }
         return true;
     }
@@ -1696,6 +1986,12 @@ struct llama_moe_cache::impl {
                 stats_small.misses + stats_large.misses, prefetch_stats.bytes / 1024.0 / 1024.0,
                 prefetch_stats.demand_evictions + prefetch_stats.prefetch_evictions,
                 prefetch_stats.demand_evictions, prefetch_stats.prefetch_evictions);
+            for (const device & d : devices) {
+                if (d.event_pool) {
+                    LLAMA_LOG_INFO("llama_moe_cache: upload event pool: created = %zu, reused = %zu, per expert = %d\n",
+                        d.event_pool->created, d.event_pool->reused, expert_events ? 1 : 0);
+                }
+            }
         }
         if (prefetch_mode == prefetch_mode_t::LIVE) {
             const auto qs = live_queue.stats();
@@ -1747,6 +2043,7 @@ struct llama_moe_cache::impl {
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
+        finish_clock();
     }
 };
 
@@ -1868,6 +2165,26 @@ size_t llama_moe_cache::submit_hints(std::vector<llama_moe_hint> hints) {
 
 void llama_moe_cache::reset_live_hints(uint64_t new_epoch) {
     pimpl->reset_live_hints(new_epoch);
+}
+
+size_t llama_moe_cache::pump_live_prefetch(uint64_t epoch, int32_t prev_pos) {
+    auto & p = *pimpl;
+    if (p.prefetch_mode != impl::prefetch_mode_t::LIVE || prev_pos < 0 || p.groups.empty() || p.prefetch_lookup == 0) {
+        return 0;
+    }
+    const int32_t last = p.live_queue.n_visits() - 1;
+    const int64_t now  = ggml_time_us();
+    p.live_queue.ingest(epoch, prev_pos, last);
+    // issue as if from the previous token's last lookup: deadlines (lookup + lead) and victim ages then match the
+    // queue's ordinals; no layer is being computed, so no slot is protected as current
+    p.prefetch_lookup--;
+    const size_t before = p.prefetch_stats.issued;
+    p.issue_live_prefetch(p.groups[0], -1, prev_pos, last, now);
+    p.prefetch_lookup++;
+    if (p.clock) {
+        p.clock->add_pump(ggml_time_us() - now);
+    }
+    return p.prefetch_stats.issued - before;
 }
 
 void llama_moe_cache::set_ubatch_info(const llama_moe_cache_ubatch_info & info) {

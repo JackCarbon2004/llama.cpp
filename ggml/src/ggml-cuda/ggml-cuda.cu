@@ -6912,6 +6912,50 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
 #endif
 }
 
+// The MoE cache clock's timing events (ggml-cuda-clock.h): reached only through ggml_backend_reg_get_proc_address.
+static ggml_backend_event_t ggml_backend_cuda_event_new_timing(ggml_backend_dev_t dev) {
+#ifdef GGML_CUDA_NO_PEER_COPY
+    GGML_UNUSED(dev);
+    return nullptr;
+#else
+    ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *)dev->context;
+
+    ggml_cuda_set_device(dev_ctx->device);
+
+    cudaEvent_t event;
+    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDefault));
+
+    return new ggml_backend_event {
+        /* .device  = */ dev,
+        /* .context = */ event,
+    };
+#endif
+}
+
+static int ggml_backend_cuda_event_query(ggml_backend_event_t event) {
+    if (!event) {
+        return -1;
+    }
+    const cudaError_t err = cudaEventQuery((cudaEvent_t)event->context);
+    if (err == cudaSuccess) {
+        return 1;
+    }
+    (void) cudaGetLastError(); // cudaErrorNotReady is not an error here
+    return err == cudaErrorNotReady ? 0 : -1;
+}
+
+static bool ggml_backend_cuda_event_elapsed_ms(ggml_backend_event_t start, ggml_backend_event_t end, float * ms) {
+    if (!start || !end || !ms) {
+        return false;
+    }
+    const cudaError_t err = cudaEventElapsedTime(ms, (cudaEvent_t)start->context, (cudaEvent_t)end->context);
+    if (err != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+}
+
 static void ggml_backend_cuda_device_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
     GGML_UNUSED(dev);
 
@@ -7054,6 +7098,15 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_cuda_event_new_timing") == 0) {
+        return (void *)ggml_backend_cuda_event_new_timing;
+    }
+    if (strcmp(name, "ggml_backend_cuda_event_query") == 0) {
+        return (void *)ggml_backend_cuda_event_query;
+    }
+    if (strcmp(name, "ggml_backend_cuda_event_elapsed_ms") == 0) {
+        return (void *)ggml_backend_cuda_event_elapsed_ms;
     }
     return nullptr;
 }

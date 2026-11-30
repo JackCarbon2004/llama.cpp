@@ -106,6 +106,9 @@ public:
     // Target scheduler thread API
     void drain(uint64_t epoch, int32_t cur_pos, int32_t cur_visit, int32_t cur_slot, int64_t now_us);
     void collect_to_issue(int32_t cur_pos, int32_t cur_visit, int64_t now_us, std::vector<issued_hint> & out);
+    // as drain, without retiring or deadline accounting for cur: moves the inbox into the timeline (for a pump between
+    // lookups, e.g. the sampling hook issuing the next token's first visits)
+    void ingest(uint64_t epoch, int32_t cur_pos, int32_t cur_visit);
     void reset(uint64_t new_epoch);
 
     int32_t  visit_of_slot(int32_t target_slot) const;
@@ -213,6 +216,11 @@ public:
 
     // Target scheduler thread controls
     void reset_live_hints(uint64_t new_epoch);
+    // Between decodes (the sampling hook, after hints for the next token were submitted): issue the live hints whose
+    // destinations are within the lead window of the previous token's last visit, i.e. the next token's first visits,
+    // instead of waiting for its visit 0 lookup (where visit 0 is already too late). prev_pos = the previous position.
+    // Returns the number of hints issued.
+    size_t pump_live_prefetch(uint64_t epoch, int32_t prev_pos);
     void set_ubatch_info(const llama_moe_cache_ubatch_info & info);
 
     llama_moe_hint_queue_stats live_hint_stats() const;

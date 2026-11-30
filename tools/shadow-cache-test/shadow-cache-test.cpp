@@ -1,4 +1,5 @@
 #include "llama-moe-cache.h"
+#include "llama-moe-clock.h"
 #include "llama-shadow.h"
 #include "ggml.h"
 #include "gguf.h"
@@ -12,6 +13,7 @@
 #include <filesystem>
 #include <memory>
 #include <limits>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -59,6 +61,47 @@ llama_moe_hint make_hint(uint64_t epoch, int32_t pos, int32_t visit, uint32_t ge
     h.ids         = std::move(ids);
     h.scores      = std::move(scores);
     return h;
+}
+
+// LLAMA_SHADOW_TABLE_PUMP (0011): the sampling hook ingests the next token's hints and issues them as if from the
+// previous token's last visit, so visit 0 gets lead 1 and visits 1-3 leads 2-4; visit 0's lookup then counts the
+// deadline as met, and nothing already issued is issued again
+bool test_pump_ingest_from_previous_token() {
+    llama_moe_hint_queue q(make_cfg(/*lead=*/4));
+    for (int32_t v = 0; v < 5; ++v) {
+        CHECK(q.submit(make_hint(1, 11, v, 1, { v, v + 8 })));
+    }
+    CHECK(q.submit(make_hint(1, 10, 6, 1, { 1 })));   // stale: passed before the pump
+    q.ingest(1, 10, 7);
+    std::vector<llama_moe_hint_queue::issued_hint> issued;
+    q.collect_to_issue(10, 7, 1500, issued);
+    CHECK(issued.size() == 4);
+    for (size_t i = 0; i < 4; ++i) {
+        CHECK(issued[i].pos == 11);
+        CHECK(issued[i].visit == (int32_t) i);
+        CHECK(issued[i].lead == i + 1);
+    }
+    auto st = q.stats();
+    CHECK(st.retired_late == 1);
+    CHECK(st.dest_seen == 0);   // ingest does no deadline accounting
+    q.drain(1, 11, 0, (int32_t) kSched8[0], 2000);
+    q.collect_to_issue(11, 0, 2000, issued);
+    CHECK(issued.size() == 1);  // only visit 4 is new; visits 1-3 were issued by the pump
+    CHECK(issued[0].visit == 4);
+    st = q.stats();
+    CHECK(st.dest_had_hint == 1);
+    CHECK(st.dest_missed_deadline == 0);
+    CHECK(st.missed_deadline_by_visit[0] == 0);
+    // a newer generation for a pumped visit is issued again (the shadow superseding a provisional table hint)
+    CHECK(q.submit(make_hint(1, 11, 2, 2, { 5, 6 })));
+    q.drain(1, 11, 1, (int32_t) kSched8[1], 2500);
+    q.collect_to_issue(11, 1, 2500, issued);
+    bool reissued = false;
+    for (const auto & it : issued) {
+        reissued |= it.visit == 2 && it.ids == std::vector<int32_t>{ 5, 6 };
+    }
+    CHECK(reissued);
+    return true;
 }
 
 bool test_lead_window_and_retirement() {
@@ -927,6 +970,166 @@ bool test_table_sidecar(const std::string & path) {
     return true;
 }
 
+// LLAMA_MOE_CACHE_CLOCK bookkeeping (llama-moe-clock.h) on a fake timer: each stream has a time the test sets, a mark
+// takes its stream's time, and a mark has completed once the "GPU now" has reached it
+struct fake_clock_timer : llama_moe_clock_timer {
+    std::map<ggml_backend_t, double> t;
+    std::vector<double> marks;
+    double gpu_now = 0.0;
+    size_t cap;
+    explicit fake_clock_timer(size_t cap) : cap(cap) {}
+    int32_t mark(ggml_backend_t s) override {
+        if (marks.size() >= cap) {
+            return -1;
+        }
+        marks.push_back(t[s]);
+        return (int32_t) marks.size() - 1;
+    }
+    int query(int32_t m) override { return m >= 0 && (size_t) m < marks.size() ? (marks[m] <= gpu_now ? 1 : 0) : -1; }
+    bool elapsed_ms(int32_t a, int32_t b, double & ms) override {
+        if (a < 0 || b < 0 || (size_t) a >= marks.size() || (size_t) b >= marks.size()) {
+            return false;
+        }
+        ms = marks[b] - marks[a];
+        return true;
+    }
+    size_t capacity() const override { return cap; }
+};
+
+static bool near(double a, double b) { return std::fabs(a - b) < 1e-9; }
+
+bool test_clock_timeline() {
+    // two tokens of two visits: a prefetch for visit 1 that lands late, a pumped prefetch for the next token's visit 0
+    // that lands in time, one that is never used, and CPU work in copy() that delays the expert kernels
+    ggml_backend_t C = (ggml_backend_t) (uintptr_t) 1; // compute stream
+    ggml_backend_t P = (ggml_backend_t) (uintptr_t) 2; // copy stream
+    auto owned = std::make_unique<fake_clock_timer>(1024);
+    fake_clock_timer * ft = owned.get();
+    FILE * dump = std::tmpfile();
+    CHECK(dump != nullptr);
+    llama_moe_clock clk(std::move(owned), 2, dump);
+    auto cpu = [](double gpu_ms) { return (int64_t) std::llround(1000 + 1000 * gpu_ms); }; // CPU us = GPU ms + 1 ms
+    llama_moe_clock_cpu c0;
+    c0.plan = 5; c0.slot_map = 2; c0.issue = 30; c0.issue_upload = 20; c0.after_sync = 80; c0.issued_batches = 2;
+
+    // token 10, visit 0: router done at -0.01, synced at 0, deps at 0.05, copy() returns at 0.08 (CPU)
+    ft->t[C] = -0.01; const int32_t l0 = clk.lookup_begin(C, 10, 0, 0, 1);
+    ft->t[C] = 0.0;   clk.lookup_synced(l0, C, cpu(0.0));
+    ft->t[C] = 0.05;  clk.lookup_end(l0, C, 4, 0, 0);
+    ft->t[P] = 0.10;  const int32_t b0 = clk.batch_begin(P, cpu(0.06), 10, 1, 1, 1, 10, 0, false);
+    ft->t[P] = 0.90;  clk.batch_end(b0, P, 3, 3 << 20);
+    ft->t[P] = 0.90;  const int32_t b2 = clk.batch_begin(P, cpu(0.07), 10, 1, 1, 1, 10, 0, false); // never joined
+    ft->t[P] = 1.00;  clk.batch_end(b2, P, 1, 1 << 20);
+    clk.lookup_exit(l0, c0, cpu(0.08));
+
+    // visit 1: joins b0 before it lands
+    ft->t[C] = 0.49;  const int32_t l1 = clk.lookup_begin(C, 10, 1, 1, 1);
+    ft->t[C] = 0.5;   ft->gpu_now = 0.5; clk.lookup_synced(l1, C, cpu(0.5));
+    clk.lookup_join(l1, b0, 0);
+    ft->t[C] = 0.95;  clk.lookup_end(l1, C, 3, 1, 1 << 20);
+    clk.lookup_exit(l1, llama_moe_clock_cpu(), cpu(0.51));
+    // the pump at the sampling hook
+    ft->t[P] = 1.00;  const int32_t b1 = clk.batch_begin(P, cpu(0.6), 11, 0, 0, 1, 10, 1, true);
+    ft->t[P] = 1.20;  clk.batch_end(b1, P, 2, 2 << 20);
+    clk.add_pump(40);
+
+    // token 11, visit 0: b1 has landed; copy() returns after its deps (CPU-bound launch gap 0.01)
+    ft->t[C] = 1.99;  const int32_t l2 = clk.lookup_begin(C, 11, 0, 0, 1);
+    ft->t[C] = 2.0;   ft->gpu_now = 2.0; clk.lookup_synced(l2, C, cpu(2.0));
+    clk.lookup_join(l2, b1, 0);
+    clk.lookup_join(l2, b1, 0);                     // a second hit on the same batch is not a second join
+    ft->t[C] = 2.01;  clk.lookup_end(l2, C, 2, 0, 0);
+    clk.lookup_exit(l2, llama_moe_clock_cpu(), cpu(2.02));
+
+    // a prefill lookup is not a decode lookup
+    ft->t[C] = 2.99;  const int32_t l3 = clk.lookup_begin(C, -1, -1, 0, 7);
+    ft->t[C] = 3.0;   clk.lookup_synced(l3, C, cpu(3.0));
+    ft->t[C] = 3.5;   clk.lookup_end(l3, C, 0, 8, 8 << 20);
+
+    clk.finish();
+    const auto & T = clk.totals();
+    const auto & V = clk.by_visit();
+    CHECK(T.decode_tokens == 2 && T.decode_lookups == 3);
+    CHECK(T.batches == 3 && T.batches_joined == 2 && T.hit_joins == 2 && T.reuse_syncs == 0);
+    CHECK(T.joined_not_ready == 1 && T.joined_late == 1);
+    CHECK(V.lookups.size() == 2 && V.lookups[0] == 2 && V.lookups[1] == 1);
+    CHECK(near(V.stall_ms[0], 0.05 + 0.01) && near(V.stall_ms[1], 0.45));
+    CHECK(near(V.wait_stall_ms[0], 0.0) && near(V.wait_stall_ms[1], 0.4));
+    CHECK(near(V.late_ms[1], 0.4) && V.late[1] == 1 && V.not_ready[1] == 1 && V.not_ready[0] == 0);
+    // the expert kernels start at max(go, L + CPU time to copy()'s return): 0.08, 0.95, 2.02
+    CHECK(near(V.launch_gap_ms[0], 0.03 + 0.01) && near(V.launch_gap_ms[1], 0.0));
+    CHECK(near(V.router_to_moe_ms[0], 0.09 + 0.03) && near(V.router_to_moe_ms[1], 0.46));
+    CHECK(near(T.readback_gpu_ms, 0.03));
+    CHECK(V.compute_n[0] == 1 && near(V.compute_ms[0], 0.49 - 0.08) && V.compute_n[1] == 0);
+    CHECK(T.token_gap_n == 1 && near(T.token_gap_ms, 1.99 - 0.95));
+    // issue times on the GPU clock: b0 from l0 (0.06 ms), b1 from l1 (0.6 ms)
+    CHECK(near(V.issue_to_need_ms[1], 0.5 - 0.06) && near(V.issue_to_need_ms[0], 2.0 - 0.6));
+    CHECK(T.copy_n == 3 && near(T.copy_ms, 0.8 + 0.1 + 0.2));
+    CHECK(near(T.stall_ms, 0.06 + 0.45) && near(T.wait_stall_ms, 0.4));
+    // CPU sections: readback, plan, reuse_sync, demand_upload, slot_map, issue, issue_event, issue_upload, issue_record, after_sync
+    CHECK(near(T.cpu_us[1], 5) && near(T.cpu_us[4], 2) && near(T.cpu_us[5], 30) && near(T.cpu_us[7], 20) && near(T.cpu_us[9], 80));
+    CHECK(near(V.cpu_us[9][0], 80) && near(V.cpu_us[9][1], 0) && T.pump_n == 1 && near(T.pump_us, 40));
+
+    std::rewind(dump);
+    char line[1024];
+    int n_l = 0, n_b = 0, n_hdr = 0;
+    bool pumped_ok = false, late_ok = false, l0_ok = false;
+    while (std::fgets(line, sizeof(line), dump)) {
+        if (line[0] == '#') { n_hdr++; }
+        if (line[0] == 'L') {
+            n_l++;
+            int id, pos, visit, layer, ntok, nhit, nmiss, njoin, nnr, nbat;
+            long long mbytes, s[10], self_us;
+            double cpu_ms, R, L, go, moe, wd;
+            const int n = std::sscanf(line, "L,%d,%d,%d,%d,%d,%lf,%lf,%lf,%lf,%lf,%d,%d,%lld,%d,%d,%lf,%d,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld,%lld",
+                    &id, &pos, &visit, &layer, &ntok, &cpu_ms, &R, &L, &go, &moe, &nhit, &nmiss, &mbytes, &njoin, &nnr, &wd, &nbat, &self_us,
+                    &s[0], &s[1], &s[2], &s[3], &s[4], &s[5], &s[6], &s[7], &s[8], &s[9]);
+            CHECK(n == 28);
+            if (id == l0) {
+                l0_ok = near(R, -0.01) && near(L, 0.0) && near(go, 0.05) && near(moe, 0.08) && nbat == 2 && s[1] == 5 && s[9] == 80;
+            }
+        }
+        if (line[0] == 'B') {
+            n_b++;
+            int id, anchor, ipos, ivis, pumped, tpos, tvis, tl, lead, ne, join, kind, ready;
+            long long bytes;
+            double cpu_ms, issue, start, done, need;
+            const int n = std::sscanf(line, "B,%d,%d,%d,%d,%d,%d,%d,%d,%d,%d,%lld,%lf,%lf,%lf,%lf,%d,%d,%d,%lf", &id, &anchor,
+                    &ipos, &ivis, &pumped, &tpos, &tvis, &tl, &lead, &ne, &bytes, &cpu_ms, &issue, &start, &done, &join, &kind,
+                    &ready, &need);
+            CHECK(n == 19);
+            if (id == b1) {
+                pumped_ok = pumped == 1 && tpos == 11 && tvis == 0 && join == l2 && ready == 1 && near(need, 2.0) && anchor == l1;
+            }
+            if (id == b0) {
+                late_ok = ready == 0 && near(done, 0.9) && near(start, 0.1) && near(issue, 0.06) && ne == 3;
+            }
+        }
+    }
+    // the clock closes the dump (a tmpfile) when it goes out of scope
+    CHECK(n_hdr == 3 && n_l == 4 && n_b == 3 && pumped_ok && late_ok && l0_ok);
+    return true;
+}
+
+bool test_clock_full() {
+    // out of marks: later records are dropped and counted, the earlier ones still resolve
+    auto owned = std::make_unique<fake_clock_timer>(7);
+    fake_clock_timer * ft = owned.get();
+    llama_moe_clock clk(std::move(owned), 1, nullptr);
+    ggml_backend_t C = (ggml_backend_t) (uintptr_t) 1;
+    for (int v = 0; v < 4; ++v) {
+        ft->t[C] = v;
+        const int32_t l = clk.lookup_begin(C, 5, v, v, 1);
+        clk.lookup_synced(l, C, 1000 + 1000 * v);
+        ft->t[C] = v + 0.25;
+        clk.lookup_end(l, C, 1, 0, 0);
+    }
+    clk.finish();
+    CHECK(clk.totals().full && clk.totals().dropped == 2 && clk.totals().decode_lookups == 2);
+    CHECK(near(clk.totals().stall_ms, 0.5) && clk.totals().compute_n == 1 && near(clk.totals().compute_ms, 0.75));
+    return true;
+}
+
 void run_test(const char * name, bool ok) {
     if (ok) {
         std::printf("[PASS] %s\n", name);
@@ -964,6 +1167,9 @@ int main(int argc, char ** argv) {
     llama_backend_init();
 
     run_test("lead_window_and_retirement",     test_lead_window_and_retirement());
+    run_test("pump_ingest_from_prev_token",    test_pump_ingest_from_previous_token());
+    run_test("clock_timeline",                 test_clock_timeline());
+    run_test("clock_full",                     test_clock_full());
     run_test("sparse_gaps_no_compression",     test_sparse_gaps_no_compression());
     run_test("validation_alias_and_empty",     test_validation_alias_and_empty_hints());
     run_test("supersede_and_passed_retire",    test_supersede_and_passed_retirement());
