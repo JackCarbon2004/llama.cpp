@@ -76,6 +76,7 @@
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
 #include "ggml-cuda/shadow-head.cuh"
+#include "ggml-cuda/gptoss-head.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -6950,6 +6951,18 @@ static bool ggml_backend_cuda_shadow_head(ggml_backend_t backend, const ggml_cud
     return ggml_cuda_shadow_head_launch(cuda_ctx->stream(), *args);
 }
 
+// The gpt-oss anchor-MLP head (ggml-cuda-gptoss-head.h, sidecar version 3 of llama-shadow-heads.h): five small kernels
+// queued on the backend's current stream. Only callers that ask for it through ggml_backend_reg_get_proc_address(reg,
+// "ggml_backend_cuda_gptoss_head") use it.
+static bool ggml_backend_cuda_gptoss_head(ggml_backend_t backend, const ggml_cuda_gptoss_head_args * args) {
+    if (!backend || !args || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    return ggml_cuda_gptoss_head_launch(cuda_ctx->stream(), *args);
+}
+
 // An event created with cudaEventBlockingSync: ggml_backend_event_synchronize then sleeps the calling thread instead of
 // spinning a CPU core. Only callers that ask for it through ggml_backend_reg_get_proc_address(reg,
 // "ggml_backend_cuda_event_new_blocking") get one (the live shadow's chunk events); freed by ggml_backend_event_free.
@@ -7161,6 +7174,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_shadow_head") == 0) {
         return (void *)ggml_backend_cuda_shadow_head;
+    }
+    if (strcmp(name, "ggml_backend_cuda_gptoss_head") == 0) {
+        return (void *)ggml_backend_cuda_gptoss_head;
     }
     if (strcmp(name, "ggml_backend_cuda_event_new_timing") == 0) {
         return (void *)ggml_backend_cuda_event_new_timing;

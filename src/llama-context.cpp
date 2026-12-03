@@ -119,6 +119,20 @@ struct llama_context::shadow_controller {
     // heads are the only predictor (the anchor-MLP chain without a transformer). LLAMA_SHADOW_HINT_VISITS=4-5,...:
     // the shadow's own hints go out only at these visits (the heads' hints are not affected).
     bool                    skip_eval    = false;
+    // heads only, no shadow loaded (LLAMA_SHADOW_HEADS with version-3 sidecars and no LLAMA_SHADOW_GGUF; gpt-oss anchor
+    // MLPs): one visit per target layer, the taps' own device and stores
+    bool                    headless     = false;
+    std::vector<uint32_t>   headless_sched;     // target slot of each visit (identity over the target's layers)
+    ggml_backend_dev_t      headless_dev = nullptr;
+    int32_t                 headless_n_expert = 0;
+    int32_t                 headless_width    = 0;
+    int32_t n_visits_all() const { return shadow ? shadow->n_visits() : (int32_t) headless_sched.size(); }
+    const std::vector<uint32_t> & sched_slots() const { return shadow ? shadow->schedule_target_slot() : headless_sched; }
+    int32_t n_anchor_shadow() const { return shadow ? shadow->n_anchor() : 0; }
+    // positions the controller can follow: the shadow's context (or its anchor store when sliding), else the taps' store
+    uint32_t pos_limit() const {
+        return shadow ? (slide_w > 0 ? shadow->anchor_rows() : shadow->n_ctx_train()) : (taps ? taps->rows : 0u);
+    }
     std::vector<uint8_t>    hint_visits;        // [n_visits] when set: the shadow may hint this visit
     size_t                  skipped_jobs = 0;
     ggml_backend_t          head_backend = nullptr;
@@ -197,12 +211,108 @@ struct llama_context::shadow_controller {
     mutable bool stats_logged = false;
     bool         initialized  = false;   // try_create finished (the destructor of an aborted one logs no stats)
 
+    // LLAMA_SHADOW_HEADS without LLAMA_SHADOW_GGUF: heads only, nothing else loaded (sidecar version 3, gpt-oss anchor
+    // MLPs). The target's taps feed the heads' stores; the heads hint the target layers they serve as generation 1.
+    // LLAMA_SHADOW_DISCARD=1 runs them and drops their hints (the cost arm).
+    static std::unique_ptr<shadow_controller> create_headless(
+            const llama_model & target_model,
+            const llama_cparams & cparams,
+            llama_moe_cache * moe_cache,
+            const char * heads_list) {
+        auto env_bool = [](const char * name, bool def) {
+            const char * v = getenv(name);
+            return (v && *v) ? (std::atoi(v) != 0) : def;
+        };
+        auto env_int = [](const char * name, int def) {
+            const char * v = getenv(name);
+            return (v && *v) ? std::atoi(v) : def;
+        };
+        try {
+            auto ctrl = std::make_unique<shadow_controller>();
+            ctrl->cache         = moe_cache;
+            ctrl->gguf_path     = "(none: heads only)";
+            ctrl->headless      = true;
+            ctrl->skip_eval     = true;
+            ctrl->sync_mode     = false;
+            ctrl->discard_hints = env_bool("LLAMA_SHADOW_DISCARD", false);
+            const auto & thp = target_model.hparams;
+            const int32_t n_layer = (int32_t) thp.n_layer();
+            for (int32_t il = 0; il < n_layer; ++il) {
+                ctrl->headless_sched.push_back((uint32_t) il);
+            }
+            ctrl->headless_n_expert = (int32_t) thp.n_expert;
+            ctrl->headless_width    = (int32_t) thp.n_embd;
+            ggml_backend_dev_t dev = nullptr;
+            for (size_t i = 0; i < ggml_backend_dev_count() && !dev; ++i) {
+                ggml_backend_dev_t d = ggml_backend_dev_get(i);
+                if (ggml_backend_dev_type(d) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    dev = d;
+                }
+            }
+            if (!dev || target_model.dev_layer(0) != dev) {
+                throw std::runtime_error("heads only: the target's layers must be on the first GPU");
+            }
+            ctrl->headless_dev = dev;
+            ctrl->taps = std::make_unique<llama_anchor_taps>();
+            ctrl->taps->timeout_us = (int64_t) std::max(1, env_int("LLAMA_SHADOW_ANCHOR_TIMEOUT_MS", 2000)) * 1000;
+            if (!ctrl->taps->init_headless(dev, cparams.n_ctx, (uint32_t) n_layer)) {
+                throw std::runtime_error("anchor taps could not be set up");
+            }
+            ctrl->taps->set_active_epoch(ctrl->epoch);
+            if (const char * dump = getenv("LLAMA_SHADOW_ANCHOR_DUMP"); dump && *dump) {
+                ctrl->anchor_dump_path = dump;
+            }
+            ctrl->setup_heads(heads_list, false);
+            if (ctrl->heads.empty()) {
+                LLAMA_LOG_INFO("llama_shadow: heads only with taps-only sidecars: taps run, nothing hints\n");
+            }
+            for (int32_t il = 0; il < n_layer; ++il) {
+                if (ctrl->head_visit[il] && !moe_cache->is_layer_cached(il)) {
+                    throw std::runtime_error(format("heads hint layer %d, which llama_moe_cache does not cache", il));
+                }
+            }
+            llama_moe_hint_queue_config qcfg;
+            qcfg.schedule_target_slot = ctrl->headless_sched;
+            qcfg.n_expert             = (int32_t) thp.n_expert;
+            qcfg.n_expert_used        = (int32_t) thp.n_expert_used_max();
+            qcfg.capacity             = (size_t) std::max(64, env_int("LLAMA_SHADOW_QUEUE_CAP", 1024));
+            qcfg.lead                 = 0;   // inherit LLAMA_MOE_CACHE_LEAD (default 1)
+            qcfg.gate                 = 0.0f;
+            qcfg.discard_hints        = ctrl->discard_hints;
+            qcfg.initial_epoch        = ctrl->epoch;
+            if (!moe_cache->init_live_prefetch(qcfg)) {
+                throw std::runtime_error("llama_moe_cache::init_live_prefetch failed");
+            }
+            size_t head_bytes = 0;
+            for (const auto & set : ctrl->head_sets) {
+                for (const auto & h : set->heads) {
+                    for (const ggml_tensor * t : { h.U, h.Ub, h.V, h.Vb, h.s, h.W, h.b }) {
+                        head_bytes += t ? ggml_nbytes(t) : 0;
+                    }
+                }
+            }
+            LLAMA_LOG_INFO("llama_shadow: enabled heads only (no shadow loaded; heads = %zu, taps = %d, discard = %d, store rows = %u, head weights = %.2f MiB)\n",
+                    ctrl->heads.size(), ctrl->taps->n_anchors(), ctrl->discard_hints ? 1 : 0, ctrl->taps->rows,
+                    head_bytes / (1024.0 * 1024.0));
+            if (!ctrl->heads.empty()) {
+                ctrl->head_worker = std::thread([c = ctrl.get()]() { c->head_loop(); });
+            }
+            ctrl->initialized = true;
+            return ctrl;
+        } catch (const std::exception & err) {
+            LLAMA_LOG_WARN("llama_shadow: heads only disabled (%s); continuing with demand decode\n", err.what());
+            return nullptr;
+        }
+    }
+
     static std::unique_ptr<shadow_controller> try_create(
             const llama_model & target_model,
             const llama_cparams & cparams,
             llama_moe_cache * moe_cache) {
         const char * path = getenv("LLAMA_SHADOW_GGUF");
-        if (!path || !*path) {
+        const char * heads_only = getenv("LLAMA_SHADOW_HEADS");
+        const bool headless = (!path || !*path) && heads_only && *heads_only;
+        if ((!path || !*path) && !headless) {
             return nullptr;
         }
         if (target_model.no_alloc() || target_model.hparams.vocab_only) {
@@ -233,6 +343,10 @@ struct llama_context::shadow_controller {
             const char * v = getenv(name);
             return (v && *v) ? std::strtof(v, nullptr) : def;
         };
+
+        if (headless) {
+            return create_headless(target_model, cparams, moe_cache, heads_only);
+        }
 
         try {
             auto ctrl = std::make_unique<shadow_controller>();
@@ -597,17 +711,19 @@ struct llama_context::shadow_controller {
 
     // .npy [rows, n_anchor, anchor_dim] float32 of the store's first next_pos rows (the positions decoded so far)
     void dump_anchors() const {
-        if (!shadow || !shadow->reads_anchors() || next_pos <= 0) {
+        const bool own_taps = !shadow && taps && taps->n_anchors() > 0;   // heads only: the sidecars' stores
+        if ((!own_taps && (!shadow || !shadow->reads_anchors())) || next_pos <= 0) {
             LLAMA_LOG_WARN("llama_shadow: LLAMA_SHADOW_ANCHOR_DUMP: nothing to dump\n");
             return;
         }
-        const int32_t n = std::min<int32_t>(next_pos, (int32_t) shadow->anchor_rows());
-        // the shadow's anchors, then the sidecars' extra taps (0021), in store index order
-        const int32_t na = taps ? taps->n_anchors() : shadow->n_anchor(), r = shadow->anchor_dim();
+        const int32_t n = std::min<int32_t>(next_pos, (int32_t) (shadow ? shadow->anchor_rows() : taps->rows));
+        // the shadow's anchors, then the sidecars' extra taps (0021), in store index order (heads only: store rows)
+        const int32_t na = taps ? taps->n_anchors() : shadow->n_anchor();
+        const int32_t r  = shadow ? shadow->anchor_dim() : (int32_t) taps->store(0)->ne[0];
         std::vector<float> z((size_t) n * r), out((size_t) n * na * r);
         for (int32_t j = 0; j < na; ++j) {
             bool ok = false;
-            if (j < shadow->n_anchor()) {
+            if (shadow && j < shadow->n_anchor()) {
                 ok = shadow->get_anchors(j, 0, n, z.data());
             } else if (ggml_tensor * st = taps->store(j); st && (int64_t) n <= st->ne[1]) {
                 ggml_backend_tensor_get(st, z.data(), 0, (size_t) n * st->nb[1]);
@@ -845,12 +961,12 @@ struct llama_context::shadow_controller {
             hook_overhead_us += ggml_time_us() - t0;
             return;
         }
-        if (pos < 0 || (uint32_t) pos >= (slide_w > 0 ? shadow->anchor_rows() : shadow->n_ctx_train())) {
+        if (pos < 0 || (uint32_t) pos >= pos_limit()) {
             disable(slide_w > 0 ? "sampled position exceeds the anchor store" : "sampled position exceeds shadow context window");
             hook_overhead_us += ggml_time_us() - t0;
             return;
         }
-        if (token < 0 || (uint32_t) token >= shadow->n_vocab()) {
+        if (token < 0 || (shadow && (uint32_t) token >= shadow->n_vocab())) {
             disable("sampled token out of shadow vocabulary");
             hook_overhead_us += ggml_time_us() - t0;
             return;
@@ -1003,7 +1119,7 @@ struct llama_context::shadow_controller {
             } else {
                 const llama_pos pos0 = ubatch.pos[0];
                 const llama_pos pos_end = pos0 + (llama_pos) ubatch.n_tokens;
-                const llama_pos limit = slide_w > 0 ? (llama_pos) shadow->anchor_rows() : (llama_pos) shadow->n_ctx_train();
+                const llama_pos limit = (llama_pos) pos_limit();
                 if (pos_end > limit) {
                     disable(slide_w > 0 ? "decode position exceeds the anchor store" : "decode position exceeds shadow context window");
                 } else if (ubatch.n_tokens == 1 && has_prefetched_token) {
@@ -1255,8 +1371,8 @@ struct llama_context::shadow_controller {
         if (!taps) {
             throw std::runtime_error("LLAMA_SHADOW_HEADS needs anchor taps (a re-anchored shadow and LLAMA_SHADOW_ANCHORS=1)");
         }
-        ggml_backend_dev_t hdev = ggml_backend_get_device(shadow->compute_backend());
-        head_visit.assign(shadow->n_visits(), 0);
+        ggml_backend_dev_t hdev = shadow ? ggml_backend_get_device(shadow->compute_backend()) : headless_dev;
+        head_visit.assign(n_visits_all(), 0);
         std::vector<std::unique_ptr<llama_shadow_heads>> loaded;
         size_t p = 0;
         while (p <= list.size()) {
@@ -1270,7 +1386,14 @@ struct llama_context::shadow_controller {
                 continue;
             }
             auto set = llama_shadow_heads::load(path);
-            if (set->n_expert != shadow->n_expert() || set->top_k != shadow->n_expert_used() ||
+            if (!shadow) {
+                if (set->version != 3 || set->n_expert != headless_n_expert || set->width != headless_width) {
+                    throw std::runtime_error(format("heads %s: heads only needs a version-3 sidecar with n_expert %d and width %d (it has version %d, %d, %d)",
+                            path.c_str(), headless_n_expert, headless_width, set->version, set->n_expert, set->width));
+                }
+            } else if (set->version == 3) {
+                throw std::runtime_error("heads " + path + ": a version-3 (gpt-oss) sidecar runs without a shadow (unset LLAMA_SHADOW_GGUF)");
+            } else if (set->n_expert != shadow->n_expert() || set->top_k != shadow->n_expert_used() ||
                     set->anchor_dim != shadow->anchor_dim()) {
                 throw std::runtime_error(format("heads %s: n_expert %d, top_k %d, anchor_dim %d do not match the shadow's %d, %d, %d",
                         path.c_str(), set->n_expert, set->top_k, set->anchor_dim, shadow->n_expert(),
@@ -1295,7 +1418,7 @@ struct llama_context::shadow_controller {
                 const auto & set = head_sets[i];
                 for (int32_t t = 0; t < (int32_t) set->taps.size(); ++t) {
                     const auto & tp = set->taps[t];
-                    if (tp.anchor < shadow->n_anchor()) {
+                    if (tp.anchor < n_anchor_shadow()) {
                         LLAMA_LOG_INFO("llama_shadow: %s declares a tap of %s, which the shadow taps itself: the shadow's is used\n",
                                 set->path.c_str(), tp.name.c_str());
                         continue;
@@ -1314,7 +1437,7 @@ struct llama_context::shadow_controller {
                     throw std::runtime_error(format("heads: tap of anchor %d leaves a gap after the %d tapped anchors", j, taps->n_anchors()));
                 }
                 const auto & tp = src.first->taps[src.second];
-                const int32_t expect = shadow->anchor_tap_visit(j);
+                const int32_t expect = shadow ? shadow->anchor_tap_visit(j) : tp.visit;   // heads only: the sidecar's layer
                 if (tp.visit != expect) {
                     throw std::runtime_error(format("heads %s: tap %s is declared at visit %d, the target's layout puts anchor %d at visit %d",
                             src.first->path.c_str(), tp.name.c_str(), tp.visit, j, expect));
@@ -1337,7 +1460,7 @@ struct llama_context::shadow_controller {
                 for (int32_t a : hd.input_anchor) {
                     if (a >= taps->n_anchors()) {
                         throw std::runtime_error(format("head %s reads anchor %d, the target taps %d (the shadow %d, sidecars %d)",
-                                hd.name.c_str(), a, taps->n_anchors(), shadow->n_anchor(), taps->n_anchors() - shadow->n_anchor()));
+                                hd.name.c_str(), a, taps->n_anchors(), n_anchor_shadow(), taps->n_anchors() - n_anchor_shadow()));
                     }
                 }
                 if (hd.fire_anchor >= taps->n_anchors()) {
@@ -1349,7 +1472,7 @@ struct llama_context::shadow_controller {
                 r.fire_anchor = hd.fire_anchor;
                 r.fire_visit  = taps->visits[hd.fire_anchor];
                 for (int32_t v : hd.visits) {
-                    if (v <= r.fire_visit || v >= shadow->n_visits() || visit_mark[v]) {
+                    if (v <= r.fire_visit || v >= n_visits_all() || visit_mark[v]) {
                         throw std::runtime_error(format("head %s: visit %d is not after its firing visit %d, out of range, or hinted twice",
                                 hd.name.c_str(), v, r.fire_visit));
                     }
@@ -1361,9 +1484,9 @@ struct llama_context::shadow_controller {
             head_visit = std::move(visit_mark);
         }
         if (heads.empty()) {
-            if (taps->n_anchors() > shadow->n_anchor()) {
+            if (taps->n_anchors() > n_anchor_shadow()) {
                 LLAMA_LOG_INFO("llama_shadow: heads = 0 (taps-only sidecars: %d extra taps, no head thread)\n",
-                        taps->n_anchors() - shadow->n_anchor());
+                        taps->n_anchors() - n_anchor_shadow());
                 return;
             }
             throw std::runtime_error("LLAMA_SHADOW_HEADS names no heads");
@@ -1380,7 +1503,7 @@ struct llama_context::shadow_controller {
                 throw std::runtime_error(std::string("cannot open LLAMA_SHADOW_HEADS_DUMP ") + dump);
             }
             // SHH1, int32 top-k; then per head eval and visit: int32 pos, visit, k IDs, k sigmoid scores, k calibrated P
-            const int32_t k = shadow->n_expert_used();
+            const int32_t k = shadow ? shadow->n_expert_used() : heads.front().set->top_k;
             std::fwrite("SHH1", 1, 4, head_dump);
             std::fwrite(&k, sizeof(int32_t), 1, head_dump);
         }
@@ -1408,7 +1531,7 @@ struct llama_context::shadow_controller {
         for (int32_t j = 0; j < taps->n_anchors(); ++j) {
             stores.push_back(taps->store(j));   // the shadow's stores, then the sidecars' extra taps (0021)
         }
-        const auto & sched = shadow->schedule_target_slot();
+        const auto & sched = sched_slots();
         llama_shadow_head_result res;
         auto set_idle = [&]() {
             {

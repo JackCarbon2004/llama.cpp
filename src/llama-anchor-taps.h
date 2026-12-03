@@ -35,6 +35,9 @@ struct llama_anchor_taps : public llama_shadow_anchor_source {
     uint32_t             n_target_visits = 0;
 
     bool init(llama_shadow * shadow, uint32_t n_target_visits);
+    // heads without a shadow (sidecar version 3, gpt-oss): no shadow anchors; every anchor is a sidecar's (add_extra),
+    // stores of `rows` positions on `device`
+    bool init_headless(ggml_backend_dev_t device, uint32_t rows, uint32_t n_target_visits);
 
     // 0021: an anchor the shadow does not read (A3 / B3 for UA-288), declared by a heads sidecar (version 2) that owns
     // its projection and store (llama_shadow_heads::init_taps): anchor index j must be n_anchors() (no gaps), its tap

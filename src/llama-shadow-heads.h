@@ -17,6 +17,14 @@
 // layout). The live controller adds them to the target's anchor taps (llama_anchor_taps::add_extra) with stores the
 // sidecar owns, so heads can read them while the shadow and its anchors stay exactly as they were. A sidecar may hold
 // taps and no heads (a taps-only sidecar, for the tap parity check).
+//
+// Version 3 (gpt-oss anchor MLPs, research repo llamacpp/convert_gptoss_heads.py from gptoss/mlp_engine_train.py): no
+// shadow. Each tap writes one store row per position, [z | x]: x = h / rms(h) (RMS norm without gain, the target's eps)
+// and, for rNNN inputs, z = (x - mu) @ P (anchor_dim = NNN; 0 for full-width inputs). A head serves the target layers of
+// one anchor with independent per-layer MLPs on the concatenated z (or x) of its input anchors (and their mean over the
+// previous `context` positions) plus the target's router of that layer on the firing anchor's x as a prior:
+//   logit[l] = s[l] (W[l] x_a + b[l]) + V[l]^T GELU_erf(U[l] in + Ub[l]) + Vb[l], top_k, P = sigmoid(logit)
+// Tap indices are the order of shadow_heads.taps; visits are target layers (gpt-oss: one visit per layer).
 
 #include "llama.h"
 #include "ggml.h"
@@ -53,6 +61,13 @@ struct llama_shadow_head {
     int32_t              max_edges = 0;
     std::vector<double>  edges;     // [n_visits][max_edges], padded with +inf
     std::vector<float>   rates;     // [n_visits][max_edges - 1], padded with the last rate
+    // version 3 (gpt-oss): visits are the served target layers, input_anchor / fire_anchor are tap indices
+    int32_t kind    = 1;             // 1: shared hidden layer (versions 1 and 2), 3: per-layer MLPs + router prior
+    int32_t context = 0;             // also the mean of the inputs at the previous `context` positions
+    int32_t in_off  = 0;             // the input slice of a store row
+    int32_t in_dim  = 0;
+    ggml_tensor * U = nullptr, * Ub = nullptr, * V = nullptr, * Vb = nullptr, * s = nullptr, * W = nullptr, * b = nullptr;
+    std::vector<float> U_f32, V_f32, W_f32;   // CPU reference copies
 
     ggml_tensor * w1 = nullptr;     // host copies (sidecar context): [d_in, hidden], [hidden], [hidden, n_out], [n_out]
     ggml_tensor * b1 = nullptr;
@@ -71,6 +86,8 @@ struct llama_shadow_tap {
     int32_t       anchor = -1;
     int32_t       visit  = -1;
     int32_t       width  = 0;          // raw anchor width (the target's n_embd)
+    int32_t       row_width = 0;       // floats per store row (version 3: anchor_dim + width; else anchor_dim)
+    double        norm_eps  = -1.0;    // version 3: RMS-normalize x with this eps before projecting
     ggml_tensor * mean    = nullptr;   // [width]
     ggml_tensor * stdev   = nullptr;   // [width] (not `std`: GCC rejects a member that changes the meaning of std::)
     ggml_tensor * basis_t = nullptr;   // [width, anchor_dim] (ggml order)
@@ -90,6 +107,10 @@ public:
 
     // CPU reference (double accumulation): x = the head's raw input row [d_in] (its anchors concatenated)
     LLAMA_API void eval_cpu(int32_t h, const float * x, llama_shadow_head_result & r) const;
+    // version 3 CPU reference: in = the input [d_in] (gather_cpu), xa = the firing anchor's x [width]
+    LLAMA_API void eval_cpu_v3(int32_t h, const float * in, const float * xa, llama_shadow_head_result & r) const;
+    // version 3: the kernel's gather from host copies of the stores (rows[t] = tap t's store, row_width floats per row)
+    LLAMA_API void gather_cpu(int32_t h, const std::vector<const float *> & rows, llama_pos pos, float * in, float * xa) const;
 
     // Version-2 taps: device copies of their projections and a zeroed [anchor_dim, rows] F32 store each, on `dev`
     LLAMA_API bool init_taps(ggml_backend_dev_t dev, uint32_t rows);
@@ -119,6 +140,10 @@ public:
     int32_t                        top_k      = 0;
     int32_t                        anchor_dim = 0;
     int32_t                        version    = 1;
+    int32_t                        width      = 0;     // version 3: the target's n_embd (the x part of a store row)
+    double                         norm_eps   = 0.0;   // version 3
+    std::string                    input_kind;         // version 3: "rNNN" or "full"
+    int32_t                        lead       = 0;     // version 3: the engine lead the layers were assigned for
     std::vector<llama_shadow_head> heads;
     std::vector<llama_shadow_tap>  taps;       // version 2, in store index order
 
@@ -131,13 +156,14 @@ private:
     ggml_context * store_ctx = nullptr;    // the taps' anchor stores
     ggml_backend_buffer_t taps_buf  = nullptr;
     ggml_backend_buffer_t store_buf = nullptr;
-    void * head_fn = nullptr;              // ggml_backend_cuda_shadow_head_t
+    void * head_fn = nullptr;              // ggml_backend_cuda_shadow_head_t (version 3: ggml_backend_cuda_gptoss_head_t)
     bool dev_ready = false;
 
     struct dev_head {
         ggml_tensor * w1 = nullptr, * b1 = nullptr, * w2 = nullptr, * b2 = nullptr;
         ggml_tensor * edges = nullptr, * rates = nullptr, * n_edges = nullptr;
         ggml_tensor * scratch = nullptr, * out = nullptr;
+        ggml_tensor * U = nullptr, * Ub = nullptr, * V = nullptr, * Vb = nullptr, * s = nullptr, * W = nullptr, * b = nullptr;
         ggml_backend_event_t done = nullptr;   // recorded after the readback; blocking-sync where the backend offers it
         int32_t * host_out = nullptr;   // in host_buf (pinned when the device has a host buffer type)
     };

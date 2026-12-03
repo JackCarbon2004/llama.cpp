@@ -15,6 +15,11 @@
 // store, on the device) and the CPU reference, prints their agreement and writes the device result to --proj-out
 // (float32 [positions, n_taps, anchor_dim]) for heads_parity.py --taps. --anchors may then be omitted for a taps-only
 // sidecar.
+//
+// Version 3 (gpt-oss anchor MLPs): store rows are [z | x] (anchor_dim + width floats), --anchors is the live run's
+// LLAMA_SHADOW_ANCHOR_DUMP of those rows (float32 [positions, n_taps, anchor_dim + width]); the heads run at every
+// position (the context rows are the earlier positions of the same file). --raw takes the trace's raw residuals
+// [positions, n_taps, width] and checks the taps' [z | x] rows.
 
 #include "llama-shadow-heads.h"
 
@@ -116,7 +121,7 @@ static int check_taps(llama_shadow_heads & hs, const std::string & raw_path, con
         return 1;
     }
     const int64_t N = n_limit > 0 ? std::min<int64_t>(n_limit, shp[0]) : shp[0], NA = shp[1], W = shp[2];
-    const int64_t R = hs.anchor_dim, NT = (int64_t) hs.taps.size();
+    const int64_t R = hs.version == 3 ? hs.taps[0].row_width : hs.anchor_dim, NT = (int64_t) hs.taps.size();
     for (const auto & t : hs.taps) {
         if (t.anchor >= NA || t.width != W) {
             fprintf(stderr, "tap %s: anchor %d / width %d not in %s (%lld anchors x %lld)\n", t.name.c_str(), t.anchor, t.width,
@@ -273,8 +278,9 @@ int main(int argc, char ** argv) {
 
     std::vector<float> anc;
     std::vector<int64_t> shp;
-    if (!read_npy_f32(anchors_path, anc, shp) || shp.size() != 3 || shp[2] != hs->anchor_dim) {
-        fprintf(stderr, "cannot read %s as float32 [positions, n_anchor, %d]\n", anchors_path.c_str(), hs->anchor_dim);
+    const int64_t row_w = hs->version == 3 ? hs->taps[0].row_width : hs->anchor_dim;
+    if (!read_npy_f32(anchors_path, anc, shp) || shp.size() != 3 || shp[2] != row_w) {
+        fprintf(stderr, "cannot read %s as float32 [positions, n_anchor, %lld]\n", anchors_path.c_str(), (long long) row_w);
         return 1;
     }
     const int64_t N = n_limit > 0 ? std::min<int64_t>(n_limit, shp[0]) : shp[0], NA = shp[1], D = shp[2];
@@ -328,19 +334,37 @@ int main(int argc, char ** argv) {
             fwrite(&nv, sizeof(int32_t), 1, fo);
         }
     }
+    // version 3: per-anchor host copies of the store rows, for the CPU gather
+    std::vector<std::vector<float>> host_rows;
+    std::vector<const float *> host_ptr;
+    if (hs->version == 3) {
+        host_rows.resize(NA);
+        for (int64_t j = 0; j < NA; ++j) {
+            host_rows[j].resize((size_t) N * D);
+            for (int64_t t = 0; t < N; ++t) {
+                std::memcpy(host_rows[j].data() + t * D, anc.data() + ((size_t) t * NA + j) * D, D * sizeof(float));
+            }
+            host_ptr.push_back(host_rows[j].data());
+        }
+    }
     int rc = 0;
     for (size_t h = 0; h < hs->heads.size(); ++h) {
         const auto & hd = hs->heads[h];
         const int32_t nv = hd.n_visits(), k = hs->top_k;
-        std::vector<float> x(hd.d_in);
+        std::vector<float> x(hd.d_in), xa(std::max(1, hs->width));
         size_t same_order = 0, same_set = 0, p_diff = 0, keep_diff = 0, total = 0;
         double max_raw = 0.0;
         llama_shadow_head_result rc_cpu, rc_dev;
         for (int64_t t = 0; t < N; ++t) {
-            for (size_t i = 0; i < hd.inputs.size(); ++i) {
-                std::memcpy(x.data() + i * D, anc.data() + ((size_t) t * NA + hd.input_anchor[i]) * D, D * sizeof(float));
+            if (hd.kind == 3) {
+                hs->gather_cpu((int32_t) h, host_ptr, (llama_pos) t, x.data(), xa.data());
+                hs->eval_cpu_v3((int32_t) h, x.data(), xa.data(), rc_cpu);
+            } else {
+                for (size_t i = 0; i < hd.inputs.size(); ++i) {
+                    std::memcpy(x.data() + i * D, anc.data() + ((size_t) t * NA + hd.input_anchor[i]) * D, D * sizeof(float));
+                }
+                hs->eval_cpu((int32_t) h, x.data(), rc_cpu);
             }
-            hs->eval_cpu((int32_t) h, x.data(), rc_cpu);
             if (dev) {
                 if (!hs->launch((int32_t) h, be, stores, (llama_pos) t) || !hs->finish((int32_t) h, be, rc_dev)) {
                     fprintf(stderr, "head %zu: device eval failed at position %lld\n", h, (long long) t);

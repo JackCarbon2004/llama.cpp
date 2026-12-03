@@ -1,5 +1,7 @@
 #include "models.h"
 
+#include "../llama-anchor-taps.h"
+
 void llama_model_openai_moe::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all);
@@ -134,6 +136,21 @@ llama_model_openai_moe::graph::graph(const llm_graph_params & params) : llm_grap
 
         cur = build_cvec(cur, il);
         cb(cur, "l_out", il);
+
+        // anchor taps (gpt-oss anchor-MLP heads, sidecar version 3 of llama-shadow-heads.h): after the layers the heads
+        // read, write [z | x] of this layer's output into their stores (expanded here, so the write runs right after
+        // the layer, before the later layers in graph order). A layer is one visit; the last layer is never tapped
+        // (its rows are cropped to the outputs).
+        if (anchor_taps && il < n_layer - 1) {
+            for (size_t j = 0; j < anchor_taps->visits.size(); ++j) {
+                if (anchor_taps->visits[j] == il) {
+                    ggml_tensor * w = anchor_taps->build(ctx0, cur, inp_pos, (int32_t) j);
+                    ggml_build_forward_expand(gf, w);
+                    res->t_anchor_taps.resize(anchor_taps->visits.size(), nullptr);
+                    res->t_anchor_taps[j] = w;
+                }
+            }
+        }
 
         // input for next layer
         inpL = cur;

@@ -47,6 +47,19 @@ bool llama_anchor_taps::init(llama_shadow * sh, uint32_t n_target_visits) {
     return true;
 }
 
+bool llama_anchor_taps::init_headless(ggml_backend_dev_t device, uint32_t n_rows, uint32_t n_target_visits) {
+    shadow = nullptr;
+    if (!device || ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU || n_rows == 0) {
+        LLAMA_LOG_WARN("%s: anchor taps need a GPU device (device events) and a store of at least one row\n", __func__);
+        return false;
+    }
+    dev      = device;
+    n_shadow = 0;
+    rows     = n_rows;
+    this->n_target_visits = n_target_visits;
+    return true;
+}
+
 llama_anchor_taps::~llama_anchor_taps() {
     for (ggml_backend_event_t ev : events) {
         ggml_backend_event_free(ev);
@@ -67,9 +80,13 @@ bool llama_anchor_taps::add_extra(int32_t j, int32_t visit, const llama_shadow_h
         LLAMA_LOG_WARN("%s: anchor %d taps visit %d outside the target's %u visits\n", __func__, j, visit, n_target_visits);
         return false;
     }
-    if (t.width != shadow->anchor_width() || t.store->ne[0] != shadow->anchor_dim() || t.store->ne[1] < (int64_t) rows) {
+    if (shadow && (t.width != shadow->anchor_width() || t.store->ne[0] != shadow->anchor_dim() || t.store->ne[1] < (int64_t) rows)) {
         LLAMA_LOG_WARN("%s: anchor %d: width %d / dim %lld / rows %lld do not match the shadow's %d / %d / %u\n", __func__, j,
                 t.width, (long long) t.store->ne[0], (long long) t.store->ne[1], shadow->anchor_width(), shadow->anchor_dim(), rows);
+        return false;
+    }
+    if (!shadow && t.store->ne[1] < (int64_t) rows) {
+        LLAMA_LOG_WARN("%s: anchor %d: the store holds %lld rows, the taps need %u\n", __func__, j, (long long) t.store->ne[1], rows);
         return false;
     }
     ggml_backend_buffer_t sb = t.store->buffer;
