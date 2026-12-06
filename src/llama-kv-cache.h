@@ -168,6 +168,10 @@ public:
 
     std::vector<uint32_t> get_layer_ids() const;
     ggml_tensor * get_k_storage(int32_t il) const;
+    // KV-borrow (0028, llama-kvb.h): read access to the storage for another graph on the same device
+    ggml_tensor * get_v_storage(int32_t il) const;
+    bool          get_v_trans() const { return v_trans; }
+    bool          has_layer(int32_t il) const { return map_layer_ids.find(il) != map_layer_ids.end(); }
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 

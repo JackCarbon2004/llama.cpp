@@ -2684,6 +2684,28 @@ struct llama_model_gptoss_shadow : public llama_model_inkling2_shadow {
     void load_arch_tensors(llama_model_loader & ml) override;
     void post_arch_tensors(llama_model_loader & ml) override;
 
+    // KV-borrow (0028, research gptoss/kv_borrow.py BorrowAttention): per layer, after the shadow's own attention and
+    // before its router, r queries per target KV group attend over the TARGET's cached K/V of earlier tokens. Optional:
+    // a GGUF without the gptoss_shadow.kv_borrow.* keys is today's shadow exactly.
+    struct kvb_layer {
+        ggml_tensor * norm   = nullptr; // LayerNorm [W]
+        ggml_tensor * norm_b = nullptr;
+        ggml_tensor * wq     = nullptr; // [W, G*r*D]
+        ggml_tensor * bq     = nullptr; // [G*r*D]
+        ggml_tensor * wo     = nullptr; // [G*r*D, W]
+        ggml_tensor * bo     = nullptr; // [W]
+        ggml_tensor * sinks  = nullptr; // [G*r] F32
+    };
+    uint32_t               kvb_kv_heads = 0;   // 0: no borrow
+    uint32_t               kvb_head_dim = 0;
+    uint32_t               kvb_r        = 0;
+    uint32_t               kvb_window   = 0;
+    std::vector<uint32_t>  kvb_sliding;        // per layer: 1 sliding, 0 full
+    std::vector<kvb_layer> kvb;
+    // set by llama_shadow::set_kv_borrow (the caller owns it); the graph reads its layers and the current snapshot
+    mutable const struct llama_kvb_link * kvb_link = nullptr;
+    bool has_kvb() const { return kvb_kv_heads > 0; }
+
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
     };

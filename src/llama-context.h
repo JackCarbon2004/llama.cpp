@@ -212,6 +212,7 @@ struct llama_context {
     void perf_reset();
 
     void shadow_notify_sampled(llama_token token, llama_pos pos, llama_seq_id seq_id);
+    void shadow_quiesce();
     void log_moe_cache_stats() const;
 
     llama_memory_breakdown memory_breakdown() const;

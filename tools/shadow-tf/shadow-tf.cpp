@@ -170,6 +170,7 @@ int main(int argc, char ** argv) {
         const int32_t * w = all.data() + (size_t) r * seq;
         window_result res;
         res.row = r;
+        llama_shadow_quiesce(ctx);   // KV-borrow: no shadow job may read the cache while it is cleared
         llama_memory_clear(mem, true);
 
         std::vector<llama_token> pre(w, w + prompt - 1);

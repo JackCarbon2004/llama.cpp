@@ -11,6 +11,7 @@
 #include "llama-model.h"
 #include "llama-moe-cache.h"
 #include "llama-shadow.h"
+#include "llama-kvb.h"
 #include "llama-anchor-taps.h"
 #include "llama-shadow-heads.h"
 #include "llama-ext.h"
@@ -48,7 +49,31 @@ struct llama_context::shadow_controller {
         uint32_t                 generation   = 1;
         llama_pos                off          = 0;      // LLAMA_SHADOW_SLIDE: the shadow evaluates pos - off
         bool                     slide        = false;  // clear the shadow's KV and move to off before this job
+        // KV-borrow (0028): the target cache's cells when the job was made (main thread); the eval reads only these
+        std::vector<llama_kvb_cache_state> kvb;
     };
+
+    // KV-borrow (0028, llama-kvb.h): a borrow shadow reads the target's own KV cache (views of its storage, same
+    // device). Jobs made at the sampling hook read cells < pos, all written by earlier decodes (the hook follows the
+    // logits readback; the target's scheduler is synchronized first). Jobs made for a decoded ubatch (prefill, a
+    // restart) read cells of that ubatch, so they are held until the target has computed it (after_ubatch), and the
+    // target's next ubatch waits until they are done (a later ubatch may reuse sliding-window cells they read).
+    // Physical safety: before the target computes a ubatch at positions >= p0, every borrow job
+    // for a position < p0 has finished reading (kvb_wait_older), so a cell a job admits is never rewritten under it (the
+    // SWA ring may reuse any cell masked for the target's next position). The job for p0 itself overlaps the target's
+    // decode of p0, which writes only cells that job masks. Before the caller mutates the target's memory (clear,
+    // seq_rm, state load), it calls llama_shadow_quiesce.
+    bool                     kvb_on      = false;
+    llama_kvb_link           kvb_link;
+    const llama_context *    kvb_ctx     = nullptr;   // its scheduler is read at each fence (sched_reserve may replace it)
+    bool                     kvb_in_ubatch = false;
+    std::vector<job>         kvb_deferred;
+    size_t                   kvb_deferred_jobs = 0;
+    size_t                   kvb_snapshots     = 0;
+    int64_t                  kvb_wait_us       = 0;   // main thread blocked on deferred (prefill) jobs
+    llama_pos                kvb_running_pos   = -1;  // first position of the job the worker is running (under mtx)
+    size_t                   kvb_order_waits   = 0;   // target ubatches that waited for an older borrow job
+    int64_t                  kvb_order_wait_us = 0;
 
     llama_moe_cache *             cache = nullptr;
     std::unique_ptr<llama_shadow> shadow;
@@ -897,6 +922,10 @@ struct llama_context::shadow_controller {
         if (!active) {
             return;
         }
+        if (kvb_on && kvb_in_ubatch) {
+            kvb_deferred.push_back(std::move(j));   // released by after_ubatch, once the target computed the ubatch
+            return;
+        }
         if (!heads.empty() && j.submit_hints && j.tokens.size() == 1 && !heads_failed.load(std::memory_order_acquire)) {
             {
                 std::lock_guard<std::mutex> lock(head_mtx);
@@ -982,6 +1011,10 @@ struct llama_context::shadow_controller {
         prefetched_pos       = pos;
         next_pos             = pos + 1;
 
+        if (kvb_on) {
+            ggml_backend_sched_synchronize(kvb_ctx->get_sched());   // normally a no-op: the logits readback already waited
+        }
+
         if (table && cache) {
             submit_table_hints(token, pos);
             if (table_pump) {
@@ -1008,6 +1041,7 @@ struct llama_context::shadow_controller {
         j.submit_hints = true;
         j.generation   = 1;
         j.off          = pos_off;
+        kvb_snapshot(j);
         enqueue_or_run(std::move(j));
 
         hook_overhead_us += ggml_time_us() - t0;
@@ -1045,6 +1079,9 @@ struct llama_context::shadow_controller {
             return false;
         }
         pos_off = new_off;
+        if (!kvb_in_ubatch) {
+            kvb_snapshot(s);   // from the sampling hook: the window's cells are all in the cache
+        }
         enqueue_or_run(std::move(s));
         return active;
     }
@@ -1081,6 +1118,11 @@ struct llama_context::shadow_controller {
     }
 
     llama_moe_cache_ubatch_info on_ubatch(const llama_ubatch & ubatch) {
+        if (kvb_on && ubatch.pos != nullptr && ubatch.n_tokens > 0) {
+            kvb_wait_older(ubatch.pos[0]);   // KV-borrow: no older job may still read cells this ubatch can rewrite
+        }
+        kvb_in_ubatch = true;   // KV-borrow: jobs queued from here wait for this ubatch (after_ubatch)
+        struct reset_flag { bool & f; ~reset_flag() { f = false; } } kvb_flag_guard{ kvb_in_ubatch };
         llama_moe_cache_ubatch_info info;
         info.epoch    = epoch;
         info.n_tokens = (int32_t) ubatch.n_tokens;
@@ -1276,6 +1318,14 @@ struct llama_context::shadow_controller {
         for (size_t i = 0; i < j.pos.size(); ++i) {
             spos[i] = j.pos[i] - j.off;
         }
+        if (kvb_on) {
+            if (j.kvb.empty()) {
+                LLAMA_LOG_ERROR("llama_shadow: KV-borrow job at pos %d without a cache snapshot\n", j.pos.empty() ? -1 : (int) j.pos[0]);
+                worker_failed.store(true, std::memory_order_release);
+                return;
+            }
+            kvb_link.caches = j.kvb;   // the worker is the link's only reader once linked
+        }
         // anchored stage starting at visit v0 released now: latency from its anchors' publish and wait return
         auto stage_latency = [&](int32_t v0) {
             for (size_t s = 0; s < stage_first_visit.size(); ++s) {
@@ -1324,7 +1374,7 @@ struct llama_context::shadow_controller {
             worker_failed.store(true, std::memory_order_release);
             return;
         }
-        if (hint_dump && j.submit_hints && j.tokens.size() == 1) {
+        if (hint_dump && j.submit_hints && j.tokens.size() == 1 && j.epoch == active_epoch.load(std::memory_order_acquire)) {
             const int32_t n_vis = scratch_out.n_visits, k = scratch_out.n_expert_used;
             std::vector<float> sc;
             std::fwrite(&j.pos[0], sizeof(int32_t), 1, hint_dump);
@@ -1364,6 +1414,160 @@ struct llama_context::shadow_controller {
         }
         hints_submitted += n_sub;
         hints_accepted  += n_acc;
+    }
+
+    // KV-borrow (0028): link a borrow shadow to the target's KV cache, or turn the live shadow off (it cannot run
+    // without the link). Called once from the llama_context constructor, after the memory exists.
+    void link_kv_borrow(const llama_context * ctx, const llama_model & target, ggml_backend_sched_t target_sched) {
+        if (!shadow || shadow->kvb_kv_heads() <= 0 || !active) {
+            return;
+        }
+        try {
+            if (target.arch != LLM_ARCH_OPENAI_MOE) {
+                throw std::runtime_error(std::string("KV-borrow is defined for gpt-oss targets, got ") + llm_arch_name(target.arch));
+            }
+            std::string err;
+            if (!llama_kvb_link_build(ctx, kvb_link, err)) {
+                throw std::runtime_error(err);
+            }
+            if ((int32_t) kvb_link.layers.size() != shadow->n_visits()) {
+                throw std::runtime_error(format("target has %zu layers, the shadow %d", kvb_link.layers.size(), shadow->n_visits()));
+            }
+            ggml_backend_t be = shadow->compute_backend();
+            for (int32_t il = 0; il < (int32_t) kvb_link.layers.size(); ++il) {
+                const auto & L = kvb_link.layers[il];
+                if (L.n_head_kv != shadow->kvb_kv_heads() || L.head_dim != shadow->kvb_head_dim()) {
+                    throw std::runtime_error(format("layer %d: target K/V %d x %d, the shadow was trained on %d x %d",
+                            il, L.n_head_kv, L.head_dim, shadow->kvb_kv_heads(), shadow->kvb_head_dim()));
+                }
+                if (L.swa != shadow->kvb_sliding(il)) {
+                    throw std::runtime_error(format("layer %d: target %s, the shadow was trained on a %s layer", il,
+                            L.swa ? "sliding" : "full", shadow->kvb_sliding(il) ? "sliding" : "full"));
+                }
+                for (ggml_tensor * t : { L.k, L.v }) {
+                    if (t == nullptr || t->buffer == nullptr ||
+                            !ggml_backend_supports_buft(be, ggml_backend_buffer_get_type(t->buffer))) {
+                        throw std::runtime_error(format("layer %d: the target's K/V buffer (%s) is not readable by the shadow's backend (%s)",
+                                il, t && t->buffer ? ggml_backend_buffer_name(t->buffer) : "none", ggml_backend_name(be)));
+                    }
+                }
+            }
+            {
+                // the attention op itself must run on the shadow's backend reading the cache view in place (a CUDA build
+                // without flash-attention kernels would otherwise copy the cache to the CPU every layer, every token)
+                ggml_init_params ip = { 8 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
+                ggml_context * pc = ggml_init(ip);
+                const auto & L0 = kvb_link.layers[0];
+                const int64_t D = L0.head_dim, G = L0.n_head_kv, H = (int64_t) shadow->kvb_kv_heads() * shadow->kvb_queries();
+                ggml_tensor * q  = ggml_new_tensor_3d(pc, GGML_TYPE_F32, D, 1, H);
+                ggml_tensor * kv = ggml_permute(pc, ggml_view_3d(pc, L0.k, D, G, 256, ggml_row_size(L0.k->type, D),
+                        ggml_row_size(L0.k->type, L0.k->ne[0]), 0), 0, 2, 1, 3);
+                ggml_tensor * probe;
+                if (!L0.v_trans) {
+                    ggml_tensor * vv = ggml_permute(pc, ggml_view_3d(pc, L0.v, D, G, 256, ggml_row_size(L0.v->type, D),
+                            ggml_row_size(L0.v->type, L0.v->ne[0]), 0), 0, 2, 1, 3);
+                    ggml_tensor * mk = ggml_new_tensor_2d(pc, GGML_TYPE_F16, 256, 1);
+                    probe = ggml_flash_attn_ext(pc, q, kv, vv, mk, L0.kq_scale, 0.0f, 0.0f);
+                    ggml_tensor * sk = ggml_new_tensor_1d(pc, GGML_TYPE_F32, H);
+                    ggml_flash_attn_ext_add_sinks(probe, sk);
+                    ggml_prec_set_acc(probe, GGML_PREC_F32);
+                } else {
+                    probe = ggml_mul_mat(pc, kv, q);
+                }
+                const bool ok = ggml_backend_supports_op(be, probe);
+                ggml_free(pc);
+                if (!ok) {
+                    throw std::runtime_error(format("the shadow's backend (%s) cannot run the borrow's %s on the target's %s cache",
+                            ggml_backend_name(be), L0.v_trans ? "mul_mat" : "flash attention", ggml_type_name(L0.k->type)));
+                }
+                for (const auto & L : kvb_link.layers) {
+                    for (ggml_tensor * t : { L.k_rot, L.v_rot, L.rope.factors }) {
+                        if (t && (!t->buffer || !ggml_backend_supports_buft(be, ggml_backend_buffer_get_type(t->buffer)))) {
+                            throw std::runtime_error("a rotation or rope-factor tensor of the target is not readable by the shadow's backend");
+                        }
+                    }
+                }
+            }
+            if (shadow->kvb_window() != kvb_link.n_swa) {
+                throw std::runtime_error(format("target sliding window %d, the shadow was trained on %d", kvb_link.n_swa, shadow->kvb_window()));
+            }
+            if (slide_w > 0) {
+                // a slide re-prefill can need cells the SWA ring has already dropped: untested, refused
+                throw std::runtime_error("LLAMA_SHADOW_SLIDE is not supported with KV-borrow");
+            }
+            (void) target_sched;
+            kvb_ctx   = ctx;
+            kvb_on    = true;
+            shadow->set_kv_borrow(&kvb_link);
+            LLAMA_LOG_INFO("llama_shadow: KV-borrow linked (G = %d, D = %d, r = %d, window = %d): %s\n",
+                    shadow->kvb_kv_heads(), shadow->kvb_head_dim(), shadow->kvb_queries(), shadow->kvb_window(),
+                    kvb_link.desc.c_str());
+        } catch (const std::exception & e) {
+            LLAMA_LOG_WARN("llama_shadow: KV-borrow link failed (%s)\n", e.what());
+            disable("KV-borrow shadow without a readable target KV cache");
+        }
+    }
+
+    // KV-borrow: the cells as they stand now (main thread)
+    void kvb_snapshot(job & j) {
+        if (kvb_on) {
+            llama_kvb_snapshot(kvb_ctx, j.kvb);
+            kvb_snapshots++;
+        }
+    }
+
+    // KV-borrow (main thread, right after the target queued a ubatch): release the jobs of that ubatch, then wait for
+    // them, so the next target ubatch cannot reuse a sliding-window cell they read
+    // KV-borrow (main thread, before the target computes a ubatch starting at p0): wait until no job for a position < p0
+    // is queued or running (see kvb_on)
+    void kvb_wait_older(llama_pos p0) {
+        if (!kvb_on || sync_mode) {
+            return;
+        }
+        auto older = [&]() {
+            if (kvb_running_pos >= 0 && kvb_running_pos < p0) {
+                return true;
+            }
+            for (const auto & q : pending_jobs) {
+                if (!q.pos.empty() && q.pos.front() < p0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        std::unique_lock<std::mutex> lock(mtx);
+        if (!older()) {
+            return;
+        }
+        const int64_t t0 = ggml_time_us();
+        cv_idle.wait(lock, [&]() { return !older(); });
+        kvb_order_waits++;
+        kvb_order_wait_us += ggml_time_us() - t0;
+    }
+
+    // KV-borrow: llama_shadow_quiesce, before the caller mutates the target's memory
+    void kvb_quiesce() {
+        if (kvb_on) {
+            wait_worker_idle();
+        }
+    }
+
+    void after_ubatch() {
+        if (!kvb_on || kvb_deferred.empty()) {
+            kvb_deferred.clear();
+            return;
+        }
+        const int64_t t0 = ggml_time_us();
+        ggml_backend_sched_synchronize(kvb_ctx->get_sched());   // the ubatch's K/V are in the cache
+        std::vector<job> jobs;
+        jobs.swap(kvb_deferred);
+        for (auto & j : jobs) {
+            kvb_snapshot(j);
+            kvb_deferred_jobs++;
+            enqueue_or_run(std::move(j));
+        }
+        wait_worker_idle();
+        kvb_wait_us += ggml_time_us() - t0;
     }
 
     // LLAMA_SHADOW_HEADS: load, check against the shadow and its taps, put the weights on the shadow's device
@@ -1636,6 +1840,7 @@ struct llama_context::shadow_controller {
                 j = std::move(pending_jobs.front());
                 pending_jobs.pop_front();
                 worker_busy = true;
+                kvb_running_pos = j.pos.empty() ? -1 : j.pos.front();
             }
 
             execute_job(j);
@@ -1643,8 +1848,9 @@ struct llama_context::shadow_controller {
             {
                 std::lock_guard<std::mutex> lock(mtx);
                 worker_busy = false;
-                if (pending_jobs.empty()) {
-                    cv_idle.notify_all();
+                kvb_running_pos = -1;
+                if (pending_jobs.empty() || kvb_on) {
+                    cv_idle.notify_all();   // KV-borrow: kvb_wait_older waits for one job, not for idle
                 }
             }
         }
@@ -1670,6 +1876,12 @@ struct llama_context::shadow_controller {
         const double c_mib = shadow ? shadow->vram_compute_bytes() / (1024.0 * 1024.0) : 0.0;
         const double ev_ms_per_tok = ev_tok > 0 ? (ev_us / 1000.0) / ev_tok : 0.0;
         const double hook_ms_per_call = hook_calls > 0 ? (hook_overhead_us / 1000.0) / hook_calls : 0.0;
+        if (kvb_on) {
+            LLAMA_LOG_INFO("llama_shadow: KV-borrow: snapshots = %zu, deferred (ubatch) jobs = %zu, main thread waited %.2f ms for them\n",
+                    kvb_snapshots, kvb_deferred_jobs, kvb_wait_us / 1000.0);
+            LLAMA_LOG_INFO("llama_shadow: KV-borrow: target ubatches that waited for an older borrow job = %zu (%.2f ms in all)\n",
+                    kvb_order_waits, kvb_order_wait_us / 1000.0);
+        }
         LLAMA_LOG_INFO("llama_shadow: summary: mode=%s, discard=%d, active=%d%s%s, vram=%.2f MiB (w=%.2f kv=%.2f cmp=%.2f)\n",
                 sync_mode ? "blocking" : "async",
                 discard_hints ? 1 : 0,
@@ -2368,6 +2580,9 @@ llama_context::llama_context(
 
         if (moe_cache) {
             shadow_ctrl = shadow_controller::try_create(model, cparams, moe_cache.get());
+            if (shadow_ctrl) {
+                shadow_ctrl->link_kv_borrow(this, model, sched.get());
+            }
             if (shadow_ctrl && shadow_ctrl->taps) {
                 sched_reserve();   // the decode graphs now carry the anchor taps
             }
@@ -2811,6 +3026,10 @@ bool llama_context::memory_update(bool optimize) {
                     LLAMA_LOG_ERROR("%s: failed to prepare memory update\n", __func__);
                     return false;
                 }
+        }
+
+        if (shadow_ctrl) {
+            shadow_ctrl->kvb_quiesce();   // KV-borrow: the update moves or rewrites cells a shadow job may read
         }
 
         // reset the previous graph results to make sure that they won't be reused
@@ -4150,8 +4369,13 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
         const auto * res = process_ubatch(ubatch, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), status);
 
+        if (res && shadow_ctrl) {
+            shadow_ctrl->after_ubatch();   // KV-borrow: this ubatch's own shadow jobs, now that its K/V exist
+        }
+
         if (!res) {
             if (shadow_ctrl) {
+                shadow_ctrl->kvb_deferred.clear();
                 shadow_ctrl->disable("target decode failed or aborted");
             }
             // the last ubatch failed or was aborted -> remove all positions of that ubatch from the memory module
@@ -5596,6 +5820,7 @@ size_t llama_context::state_get_data(uint8_t * dst, size_t size) {
 
 size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
     if (shadow_ctrl) {
+        shadow_ctrl->kvb_quiesce();   // KV-borrow: the restore overwrites the cache
         shadow_ctrl->disable("state_set_data restored context state");
     }
     llama_io_read_host io(src, size);
@@ -5644,6 +5869,7 @@ size_t llama_context::state_seq_get_data(llama_seq_id seq_id, uint8_t * dst, siz
 
 size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * src, size_t size, llama_state_seq_flags flags) {
     if (shadow_ctrl) {
+        shadow_ctrl->kvb_quiesce();   // KV-borrow: the restore overwrites the cache
         shadow_ctrl->disable("state_seq_set_data restored sequence state");
     }
     std::unique_ptr<llama_io_read_i> io;
@@ -5687,6 +5913,7 @@ size_t llama_context::state_seq_set_data(llama_seq_id seq_id, const uint8_t * sr
 
 bool llama_context::state_load_file(const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
     if (shadow_ctrl) {
+        shadow_ctrl->kvb_quiesce();   // KV-borrow: the restore overwrites the cache
         shadow_ctrl->disable("state_load_file restored session state");
     }
     llama_file file(filepath, "rb");
@@ -5750,6 +5977,7 @@ bool llama_context::state_save_file(const char * filepath, const llama_token * t
 
 size_t llama_context::state_seq_load_file(llama_seq_id seq_id, const char * filepath, llama_token * tokens_out, size_t n_token_capacity, size_t * n_token_count_out) {
     if (shadow_ctrl) {
+        shadow_ctrl->kvb_quiesce();   // KV-borrow: the restore overwrites the cache
         shadow_ctrl->disable("state_seq_load_file restored sequence state");
     }
     llama_file file(filepath, "rb");
@@ -6918,6 +7146,12 @@ void llama_context::shadow_notify_sampled(llama_token token, llama_pos pos, llam
     }
 }
 
+void llama_context::shadow_quiesce() {
+    if (shadow_ctrl) {
+        shadow_ctrl->kvb_quiesce();
+    }
+}
+
 void llama_context::log_moe_cache_stats() const {
     if (shadow_ctrl) {
         shadow_ctrl->log_stats();
@@ -6934,6 +7168,12 @@ void llama_shadow_notify_sampled(
                 llama_seq_id   seq_id) {
     if (ctx) {
         ctx->shadow_notify_sampled(token, pos, seq_id);
+    }
+}
+
+void llama_shadow_quiesce(struct llama_context * ctx) {
+    if (ctx) {
+        ctx->shadow_quiesce();
     }
 }
 

@@ -4,6 +4,7 @@
 #include "llama-arch.h"
 #include "llama-batch.h"
 #include "llama-cparams.h"
+#include "llama-kvb.h"
 #include "llama-graph.h"
 #include "llama-impl.h"
 #include "llama-memory.h"
@@ -72,6 +73,7 @@ struct llama_shadow::impl {
     bool                    staging_pinned       = false;
     std::vector<float>      logit_scratch;       // multi-token topk_logits readback
     llama_shadow_eval_profile prof;
+    int                       kvb_graphs_logged = 0;
 
     // Line A: device store of projected anchors (one [anchor_dim, rows] tensor per injected anchor) and its producer
     ggml_context_ptr              anchor_ctx;
@@ -818,6 +820,22 @@ struct llama_shadow::impl {
         }
         const int64_t t_start = ggml_time_us();
         prof.prep_us = prof.compute_us = prof.read_us = 0;
+        if (const auto * g = gptoss(); g && g->has_kvb()) {
+            // KV-borrow (0028): the caller's snapshot of the target cache must be in place for this eval
+            auto * link = const_cast<llama_kvb_link *>(g->kvb_link);
+            if (link == nullptr || link->caches.empty()) {
+                LLAMA_LOG_ERROR("%s: a KV-borrow shadow was evaluated without a linked target KV cache\n", __func__);
+                return false;
+            }
+            for (const auto & L : link->layers) {
+                if (L.cache < 0 || (size_t) L.cache >= link->caches.size() || link->caches[L.cache].n_kv == 0 ||
+                        link->caches[L.cache].n_kv > L.kv_size || link->caches[L.cache].cell_pos.size() != link->caches[L.cache].n_kv) {
+                    LLAMA_LOG_ERROR("%s: KV-borrow snapshot does not match the linked cache\n", __func__);
+                    return false;
+                }
+            }
+            link->pos_offset = pos_offset;
+        }
         const uint32_t n_vocab = shadow_model->n_vocab;
         const uint32_t n_ctx   = cparams.n_ctx;
         for (int32_t i = 0; i < n_tokens; ++i) {
@@ -929,6 +947,13 @@ struct llama_shadow::impl {
                             ggml_graph_n_nodes(gf), n_compute, s.c_str());
                 }
                 gf_active = true;
+                if (const auto * g = gptoss(); g && g->has_kvb() && kvb_graphs_logged < 4) {
+                    // the borrow's ops must run on the shadow's own backend, reading the target's cache in place
+                    kvb_graphs_logged++;
+                    LLAMA_LOG_INFO("llama_shadow: KV-borrow graph: n_tokens = %u, nodes = %d, splits = %d, copies = %d\n",
+                            ubatch.n_tokens, ggml_graph_n_nodes(gf), ggml_backend_sched_get_n_splits(sched.get()),
+                            ggml_backend_sched_get_n_copies(sched.get()));
+                }
             }
 
             gf_res->set_inputs(&ubatch);
@@ -1056,6 +1081,20 @@ struct llama_shadow::impl {
             memory->clear(true);
         }
         gf_active = false;
+    }
+
+    const llama_model_gptoss_shadow * gptoss() const {
+        return model_raw && model_raw->arch == LLM_ARCH_GPTOSS_SHADOW
+            ? static_cast<const llama_model_gptoss_shadow *>(model_raw) : nullptr;
+    }
+
+    void set_kv_borrow(llama_kvb_link * link) {
+        const auto * g = gptoss();
+        if (g == nullptr || !g->has_kvb()) {
+            return;
+        }
+        g->kvb_link = link;
+        gf_active = false;   // the graph holds views of the linked cache
     }
 
     // LLAMA_SHADOW_SLIDE (0018): positions passed to eval are shadow positions; the anchor store keeps target rows, so
@@ -1241,6 +1280,15 @@ const std::vector<int32_t> & llama_shadow::route_chunk_ends() const { return pim
 
 void llama_shadow::clear_kv() { pimpl->clear_kv(); }
 bool llama_shadow::set_pos_offset(llama_pos off) { return pimpl->set_pos_offset(off); }
+int32_t llama_shadow::kvb_kv_heads() const { const auto * g = pimpl->gptoss(); return g ? (int32_t) g->kvb_kv_heads : 0; }
+int32_t llama_shadow::kvb_head_dim() const { const auto * g = pimpl->gptoss(); return g ? (int32_t) g->kvb_head_dim : 0; }
+int32_t llama_shadow::kvb_queries()  const { const auto * g = pimpl->gptoss(); return g ? (int32_t) g->kvb_r        : 0; }
+int32_t llama_shadow::kvb_window()   const { const auto * g = pimpl->gptoss(); return g ? (int32_t) g->kvb_window   : 0; }
+bool llama_shadow::kvb_sliding(int32_t il) const {
+    const auto * g = pimpl->gptoss();
+    return g && il >= 0 && (size_t) il < g->kvb_sliding.size() && g->kvb_sliding[il] != 0;
+}
+void llama_shadow::set_kv_borrow(llama_kvb_link * link) { pimpl->set_kv_borrow(link); }
 llama_pos llama_shadow::pos_offset() const { return pimpl->pos_offset; }
 
 int32_t  llama_shadow::n_visits()      const { return pimpl->shadow_model->n_visits(); }

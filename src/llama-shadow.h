@@ -223,6 +223,16 @@ public:
     LLAMA_API void set_anchor_source(llama_shadow_anchor_source * source);
     LLAMA_API ggml_backend_t compute_backend() const; // the shadow's GPU backend (own stream), else its CPU backend
 
+    // KV-borrow (0028, llama-kvb.h): the GGUF's borrow geometry (kvb_kv_heads() == 0: no borrow). set_kv_borrow links
+    // the target's KV cache: the caller owns the link and refreshes link->caches (its cell snapshot) before each eval;
+    // an eval of a borrow shadow without a link fails. The graph is rebuilt on the next eval.
+    LLAMA_API int32_t kvb_kv_heads() const;
+    LLAMA_API int32_t kvb_head_dim() const;
+    LLAMA_API int32_t kvb_queries()  const;
+    LLAMA_API int32_t kvb_window()   const;
+    LLAMA_API bool    kvb_sliding(int32_t il) const;
+    LLAMA_API void    set_kv_borrow(struct llama_kvb_link * link);
+
     LLAMA_API size_t vram_weights_bytes() const;
     LLAMA_API size_t vram_kv_bytes()      const;
     LLAMA_API size_t vram_compute_bytes() const;

@@ -309,6 +309,11 @@ enum llm_kv {
     LLM_KV_SHADOW_SCHEDULE_PASS,
     LLM_KV_SHADOW_SCHEDULE_TARGET_SLOT,
     LLM_KV_SHADOW_ANCHOR_INJECT,
+    LLM_KV_SHADOW_KVB_KV_HEADS,       // KV-borrow (0028): target KV groups G the borrow queries read
+    LLM_KV_SHADOW_KVB_HEAD_DIM,       // the target's head dim D
+    LLM_KV_SHADOW_KVB_QUERIES,        // queries per KV group r
+    LLM_KV_SHADOW_KVB_WINDOW,         // the target's sliding window (training mask: j > s - window)
+    LLM_KV_SHADOW_KVB_SLIDING,        // per layer: 1 = sliding (window), 0 = full
     LLM_KV_METIS_PASS_COUNT,
     LLM_KV_METIS_MEMORY_LENGTH,
     LLM_KV_METIS_ROUTE_LENGTH,
@@ -634,6 +639,10 @@ enum llm_tensor {
     LLM_TENSOR_SHADOW_ANCHOR,       // anchor.%d.{weight,bias}: line-A injection adapter of anchor_names[%d]
     LLM_TENSOR_SHADOW_ANCHOR_PROJ,  // anchor.%d.projection.{mean,std}: target-width standardization
     LLM_TENSOR_SHADOW_ANCHOR_BASIS, // anchor.%d.projection.basis_t: [target_width, anchor_dim] projection
+    LLM_TENSOR_KVB_NORM,            // blk.%d.kvb_norm.{weight,bias}: KV-borrow LayerNorm (0028)
+    LLM_TENSOR_KVB_Q,               // blk.%d.kvb_q.{weight,bias}: [W, G*r*D]
+    LLM_TENSOR_KVB_OUT,             // blk.%d.kvb_out.{weight,bias}: [G*r*D, W]
+    LLM_TENSOR_KVB_SINKS,           // blk.%d.kvb_sinks: [G*r]
     LLM_TENSOR_LOOP_Q_CTRL_DOWN,
     LLM_TENSOR_LOOP_Q_CTRL_GAIN,
     LLM_TENSOR_LOOP_Q_CTRL_FORGET,

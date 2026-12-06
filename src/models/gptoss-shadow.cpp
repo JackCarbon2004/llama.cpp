@@ -1,5 +1,9 @@
 #include "models.h"
 
+#include "../llama-impl.h"
+#include "../llama-kvb.h"
+
+#include <array>
 #include <cmath>
 #include <stdexcept>
 
@@ -63,6 +67,25 @@ void llama_model_gptoss_shadow::load_arch_hparams(llama_model_loader & ml) {
     hparams.n_rot_full        = 0;
     hparams.n_rot_swa         = 0;
 
+    // KV-borrow (0028): present only in GGUFs exported from a --kv-borrow checkpoint (gptoss_shadow.kv_borrow.*)
+    uint32_t kvh = 0;
+    if (ml.get_key(LLM_KV_SHADOW_KVB_KV_HEADS, kvh, false) && kvh > 0) {
+        kvb_kv_heads = kvh;
+        ml.get_key(LLM_KV_SHADOW_KVB_HEAD_DIM, kvb_head_dim);
+        ml.get_key(LLM_KV_SHADOW_KVB_QUERIES,  kvb_r);
+        ml.get_key(LLM_KV_SHADOW_KVB_WINDOW,   kvb_window);
+        ml.get_arr(LLM_KV_SHADOW_KVB_SLIDING,  kvb_sliding);
+        if (!kvb_head_dim || !kvb_r || (int) kvb_sliding.size() != n_phys) {
+            throw std::runtime_error(format("gptoss_shadow: invalid kv_borrow hparams (heads=%u, dim=%u, r=%u, sliding=%zu, layers=%d)",
+                    kvb_kv_heads, kvb_head_dim, kvb_r, kvb_sliding.size(), n_phys));
+        }
+        for (uint32_t sl : kvb_sliding) {
+            if (sl > 1 || (sl == 1 && kvb_window == 0)) {
+                throw std::runtime_error("gptoss_shadow: kv_borrow.sliding must be 0/1, and a sliding layer needs a window");
+            }
+        }
+    }
+
     type = LLM_TYPE_UNKNOWN;
 }
 
@@ -92,11 +115,98 @@ void llama_model_gptoss_shadow::load_arch_tensors(llama_model_loader &) {
         layer.ffn_down_exps   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
         layer.ffn_down_exps_b = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "bias",   i), {n_embd, n_expert},           0);
     }
+
+    if (has_kvb()) {
+        const int64_t n_q = (int64_t) kvb_kv_heads * kvb_r * kvb_head_dim;
+        kvb.resize(n_phys);
+        for (int i = 0; i < n_phys; ++i) {
+            auto & b = kvb[i];
+            b.norm   = create_tensor(tn(LLM_TENSOR_KVB_NORM,  "weight", i), {n_embd},      0);
+            b.norm_b = create_tensor(tn(LLM_TENSOR_KVB_NORM,  "bias",   i), {n_embd},      0);
+            b.wq     = create_tensor(tn(LLM_TENSOR_KVB_Q,     "weight", i), {n_embd, n_q}, 0);
+            b.bq     = create_tensor(tn(LLM_TENSOR_KVB_Q,     "bias",   i), {n_q},         0);
+            b.wo     = create_tensor(tn(LLM_TENSOR_KVB_OUT,   "weight", i), {n_q, n_embd}, 0);
+            b.bo     = create_tensor(tn(LLM_TENSOR_KVB_OUT,   "bias",   i), {n_embd},      0);
+            b.sinks  = create_tensor(tn(LLM_TENSOR_KVB_SINKS,             i), {(int64_t) kvb_kv_heads * kvb_r}, 0);
+        }
+    }
 }
 
 void llama_model_gptoss_shadow::post_arch_tensors(llama_model_loader &) {
     // one visit per physical layer: nothing to share
 }
+
+namespace {
+
+// KV-borrow graph inputs: the borrow queries' TARGET positions (rotary) and one mask per (target cache, sliding) pair the
+// layers use, from the link's cell snapshot: [n_kv, n_tokens], 0 where llama_kvb_allowed, else -inf (F16 for flash
+// attention, F32 for the transposed-V path).
+class llm_graph_input_kvb : public llm_graph_input_i {
+public:
+    llm_graph_input_kvb(const llama_kvb_link * link, uint32_t n_tokens) : link(link), n_tokens(n_tokens) {
+        for (const auto & c : link->caches) {
+            n_kv.push_back(c.n_kv);
+        }
+        mask.assign(link->caches.size(), { nullptr, nullptr });
+    }
+
+    void set_input(const llama_ubatch * ubatch) override {
+        GGML_ASSERT(ubatch->n_tokens == n_tokens && ubatch->pos);
+        GGML_ASSERT(link->caches.size() == n_kv.size());
+        std::vector<int32_t> p(n_tokens);
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            p[i] = ubatch->pos[i] + link->pos_offset;
+        }
+        ggml_backend_tensor_set(pos, p.data(), 0, p.size() * sizeof(int32_t));
+        std::vector<float>       m;
+        std::vector<ggml_fp16_t> m16;
+        for (size_t c = 0; c < mask.size(); ++c) {
+            const auto & st = link->caches[c];
+            GGML_ASSERT(st.n_kv == n_kv[c] && st.cell_pos.size() == st.n_kv);
+            for (int swa = 0; swa < 2; ++swa) {
+                if (!mask[c][swa]) {
+                    continue;
+                }
+                m.assign((size_t) st.n_kv * n_tokens, -INFINITY);
+                for (uint32_t i = 0; i < n_tokens; ++i) {
+                    for (uint32_t j = 0; j < st.n_kv; ++j) {
+                        if (llama_kvb_allowed(st.cell_pos[j], p[i], swa != 0, link->n_swa)) {
+                            m[(size_t) i * st.n_kv + j] = 0.0f;
+                        }
+                    }
+                }
+                if (mask[c][swa]->type == GGML_TYPE_F16) {   // the flash-attention mask, filled as F16 (no cast kernel)
+                    m16.resize(m.size());
+                    ggml_fp32_to_fp16_row(m.data(), m16.data(), (int64_t) m.size());
+                    ggml_backend_tensor_set(mask[c][swa], m16.data(), 0, m16.size() * sizeof(ggml_fp16_t));
+                } else {
+                    ggml_backend_tensor_set(mask[c][swa], m.data(), 0, m.size() * sizeof(float));
+                }
+            }
+        }
+    }
+
+    bool can_reuse(const llm_graph_params & params) override {
+        if (params.ubatch.n_tokens != n_tokens || link->caches.size() != n_kv.size()) {
+            return false;
+        }
+        for (size_t c = 0; c < n_kv.size(); ++c) {
+            if (link->caches[c].n_kv != n_kv[c]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    ggml_tensor * pos = nullptr;
+    std::vector<std::array<ggml_tensor *, 2>> mask;   // [cache][sliding]
+
+    const llama_kvb_link * link;
+    const uint32_t         n_tokens;
+    std::vector<uint32_t>  n_kv;
+};
+
+} // namespace
 
 llama_model_gptoss_shadow::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
     const auto & m = static_cast<const llama_model_gptoss_shadow &>(model);
@@ -149,6 +259,86 @@ llama_model_gptoss_shadow::graph::graph(const llm_graph_params & params) : llm_g
     llm_graph_input_attn_kv * inp_attn = build_attn_inp_kv();
     ggml_tensor * inp_pos = build_inp_pos();
 
+    // KV-borrow (0028): inputs and views of the target's KV cache storage, linked by llama_shadow::set_kv_borrow
+    const llama_kvb_link * link = m.has_kvb() ? m.kvb_link : nullptr;
+    llm_graph_input_kvb * inp_kvb = nullptr;
+    // (no link yet: the scheduler's reserve at load builds the plain graph; llama_shadow::eval refuses to run a borrow
+    // shadow unlinked, and linking rebuilds the graph, whose larger compute buffer the allocator then grows)
+    if (m.has_kvb() && link != nullptr) {
+        GGML_ASSERT((int) link->layers.size() == n_vis);
+        auto inp = std::make_unique<llm_graph_input_kvb>(link, (uint32_t) n_tokens);
+        inp->pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_tokens);
+        ggml_set_input(inp->pos);
+        ggml_set_name(inp->pos, "kvb_pos");
+        for (int il = 0; il < n_vis; ++il) {
+            const auto & src = link->layers[il];
+            auto & mk = inp->mask.at(src.cache)[src.swa ? 1 : 0];
+            if (!mk) {
+                // F16 for flash attention (V not transposed), F32 for soft_max_ext
+                mk = ggml_new_tensor_2d(ctx0, src.v_trans ? GGML_TYPE_F32 : GGML_TYPE_F16, link->caches[src.cache].n_kv, n_tokens);
+                ggml_set_input(mk);
+                ggml_format_name(mk, "kvb_mask_c%d_s%d", src.cache, src.swa ? 1 : 0);
+            }
+        }
+        inp_kvb = static_cast<llm_graph_input_kvb *>(res->add_input(std::move(inp)));
+    }
+
+    // BorrowAttention (research gptoss/kv_borrow.py): Wo(attn(rope(Wq(LN(x))), K_target[j < s], V_target[j < s], sinks))
+    auto build_kvb = [&](int il, ggml_tensor * x) -> ggml_tensor * {
+        const auto & b   = m.kvb[il];
+        const auto & src = link->layers[il];
+        const int64_t G = m.kvb_kv_heads, H = (int64_t) m.kvb_kv_heads * m.kvb_r, D = m.kvb_head_dim;
+        const uint32_t n_kv = link->caches[src.cache].n_kv;
+
+        ggml_tensor * xn = layer_norm(x, b.norm, b.norm_b);
+        ggml_tensor * q  = ggml_add(ctx0, shadow_mm(b.wq, xn), as_f32(b.bq));           // [H*D, T]
+        q = ggml_reshape_3d(ctx0, q, D, H, n_tokens);
+        if (src.rope.n_rot > 0) {
+            const auto & rp = src.rope;
+            q = ggml_rope_ext(ctx0, q, inp_kvb->pos, rp.factors, rp.n_rot, rp.type, rp.n_ctx_orig, rp.freq_base,
+                    rp.freq_scale, rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
+        }
+        if (src.k_rot) {
+            q = llama_mul_mat_hadamard(ctx0, q, src.k_rot);   // the cache keeps keys rotated (quantized K)
+        }
+        cb(q, "kvb_q", il);
+
+        // the target cache's cells [0, n_kv) of stream 0, as llama_kv_cache::get_k / get_v view them
+        ggml_tensor * k = ggml_view_3d(ctx0, src.k, D, G, n_kv,
+                ggml_row_size(src.k->type, D), ggml_row_size(src.k->type, src.k->ne[0]), 0);
+        k = ggml_permute(ctx0, k, 0, 2, 1, 3);                                             // [D, n_kv, G]
+
+        ggml_tensor * mk = inp_kvb->mask[src.cache][src.swa ? 1 : 0];
+        ggml_tensor * qp = ggml_permute(ctx0, q, 0, 2, 1, 3);                             // [D, T, H]
+        ggml_tensor * out;
+        if (!src.v_trans) {
+            ggml_tensor * v = ggml_view_3d(ctx0, src.v, D, G, n_kv,
+                    ggml_row_size(src.v->type, D), ggml_row_size(src.v->type, src.v->ne[0]), 0);
+            v = ggml_permute(ctx0, v, 0, 2, 1, 3);                                         // [D, n_kv, G]
+            out = ggml_flash_attn_ext(ctx0, qp, k, v, mk, src.kq_scale, 0.0f, 0.0f);     // [D, H, T]
+            ggml_flash_attn_ext_add_sinks(out, b.sinks);
+            ggml_prec_set_acc(out, GGML_PREC_F32);
+        } else {
+            // a target without flash attention keeps V transposed: [kv_size, n_embd_v_gqa] (cells contiguous)
+            ggml_tensor * kq = ggml_mul_mat(ctx0, k, qp);                                  // [n_kv, T, H]
+            ggml_prec_set_acc(kq, GGML_PREC_F32);
+            kq = ggml_soft_max_ext(ctx0, kq, mk, src.kq_scale, 0.0f);
+            ggml_soft_max_add_sinks(kq, b.sinks);
+            ggml_tensor * v = ggml_view_3d(ctx0, src.v, n_kv, D, G,
+                    ggml_row_size(src.v->type, src.kv_size), ggml_row_size(src.v->type, (int64_t) src.kv_size * D), 0);
+            ggml_tensor * kqv = ggml_mul_mat(ctx0, v, kq);                                 // [D, T, H]
+            out = ggml_permute(ctx0, kqv, 0, 2, 1, 3);                                     // [D, H, T]
+        }
+        if (src.v_rot) {
+            out = llama_mul_mat_hadamard(ctx0, out, src.v_rot);
+        }
+        out = ggml_reshape_2d(ctx0, ggml_is_contiguous(out) ? out : ggml_cont(ctx0, out), H * D, n_tokens);   // FA output is contiguous already
+        cb(out, "kvb_attn", il);
+        ggml_tensor * o = ggml_add(ctx0, shadow_mm(b.wo, out), as_f32(b.bo));
+        cb(o, "kvb_out", il);
+        return o;
+    };
+
     ggml_tensor * cur = ggml_add(ctx0, build_inp_embd(model.tok_embd), ggml_get_rows(ctx0, model.pos_embd, inp_pos));
     cb(cur, "residual_embedding_position", -1);
 
@@ -199,6 +389,10 @@ llama_model_gptoss_shadow::graph::graph(const llm_graph_params & params) : llm_g
             ggml_prec_set_acc(delta, GGML_PREC_F32);
         }
         cur = ggml_add(ctx0, cur, delta);
+
+        if (inp_kvb) {
+            cur = ggml_add(ctx0, cur, build_kvb(il, cur));   // x1 = x + a; x1 + borrow(x1), as attach_borrow
+        }
 
         // h = LN2(x); router logits; the shadow's own tiny experts on its own top-k
         ggml_tensor * h      = layer_norm(cur, layer.ffn_norm, layer.ffn_norm_b);

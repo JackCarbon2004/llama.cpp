@@ -1737,6 +1737,10 @@ extern "C" {
                        llama_pos   pos,
                     llama_seq_id   seq_id);
 
+    // KV-borrow live shadow (0028): wait until no shadow job reads the target's KV cache. Call before mutating the
+    // context's memory (llama_memory_clear, seq_rm, state loads). No-op without a KV-borrow shadow.
+    LLAMA_API void                           llama_shadow_quiesce(struct llama_context * ctx);
+
     // Log MoE cache, prefetch, and live shadow statistics before context teardown
     LLAMA_API void                           llama_moe_cache_print_stats(const struct llama_context * ctx);
 
