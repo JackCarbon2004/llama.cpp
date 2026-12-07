@@ -147,6 +147,7 @@ struct llama_shadow::impl {
         if (params.lean_graph || params.fused_graph) {
             precast_small_f16();
         }
+        fold_kvb_norm();
         if (params.fused_graph) {
             build_fused_weights();
         }
@@ -515,6 +516,113 @@ struct llama_shadow::impl {
             precast_ctxs.push_back(std::move(ctx));
             precast_bufs.push_back(std::move(buf));
         }
+    }
+
+    // KV-borrow (0028): fold each borrow LayerNorm's weight and bias into its query projection, once, into new tensors
+    // beside the originals: Wq' = Wq diag(g), bq' = bq + Wq beta. The graph then runs norm -> Wq' -> + bq' (2 kernels
+    // fewer per layer and token; the same function up to rounding: the products are rounded once more to Wq's type).
+    // LLAMA_SHADOW_KVB_FOLD=0 keeps the unfolded graph (the parity reference).
+    std::vector<ggml_context_ptr>        kvb_fold_ctxs;
+    std::vector<ggml_backend_buffer_ptr> kvb_fold_bufs;
+    int                                  kvb_folded = 0;
+
+    void fold_kvb_norm() {
+        if (model_raw->arch != LLM_ARCH_GPTOSS_SHADOW) {
+            return;
+        }
+        auto * m = static_cast<llama_model_gptoss_shadow *>(model_raw);
+        if (!m->has_kvb()) {
+            return;
+        }
+        if (const char * v = getenv("LLAMA_SHADOW_KVB_FOLD"); v && *v && std::atoi(v) == 0) {
+            LLAMA_LOG_INFO("llama_shadow: KV-borrow: LayerNorm fold off (LLAMA_SHADOW_KVB_FOLD=0)\n");
+            return;
+        }
+        // readable: plain host memory, or a GPU device's buffer (which implements tensor_get). A CPU "extra" buffer type
+        // (e.g. AMX, which packs F16 matmul weights and cannot give them back) is neither: then nothing is folded
+        auto readable = [](const ggml_tensor * t) {
+            if (!(t && t->buffer && (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_F32) && ggml_is_contiguous(t))) {
+                return false;
+            }
+            if (ggml_backend_buffer_is_host(t->buffer)) {
+                return true;
+            }
+            const ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(t->buffer));
+            return dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU;
+        };
+        for (const auto & b : m->kvb) {
+            if (!readable(b.norm) || !readable(b.norm_b) || !readable(b.wq) || !readable(b.bq) ||
+                    b.wq->buffer != m->kvb[0].wq->buffer || b.wq->type != m->kvb[0].wq->type) {
+                LLAMA_LOG_INFO("llama_shadow: KV-borrow: LayerNorm not folded (needs F16/F32 borrow weights in host or GPU memory)\n");
+                return;
+            }
+        }
+        const size_t n_layers = m->kvb.size();
+        ggml_init_params ip = { ggml_tensor_overhead() * 2 * n_layers, nullptr, /*no_alloc =*/ true };
+        ggml_context_ptr ctx(ggml_init(ip));
+        std::vector<std::pair<ggml_tensor *, ggml_tensor *>> made;
+        for (size_t il = 0; il < n_layers; ++il) {
+            const auto & b = m->kvb[il];
+            ggml_tensor * w = ggml_new_tensor_2d(ctx.get(), b.wq->type, b.wq->ne[0], b.wq->ne[1]);
+            ggml_tensor * c = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, b.bq->ne[0]);
+            ggml_format_name(w, "blk.%zu.kvb_q.weight.folded", il);
+            ggml_format_name(c, "blk.%zu.kvb_q.bias.folded", il);
+            made.emplace_back(w, c);
+        }
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_buffer_get_type(m->kvb[0].wq->buffer)));
+        if (!buf) {
+            LLAMA_LOG_WARN("llama_shadow: KV-borrow: could not allocate the folded projections; using the unfolded graph\n");
+            return;
+        }
+        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        std::vector<ggml_fp16_t> h;
+        auto read_f32 = [&](const ggml_tensor * t, std::vector<float> & out) {
+            const int64_t n = ggml_nelements(t);
+            out.resize(n);
+            if (t->type == GGML_TYPE_F32) {
+                ggml_backend_tensor_get(t, out.data(), 0, n * sizeof(float));
+            } else {
+                h.resize(n);
+                ggml_backend_tensor_get(t, h.data(), 0, n * sizeof(ggml_fp16_t));
+                ggml_fp16_to_fp32_row(h.data(), out.data(), n);
+            }
+        };
+        std::vector<float> wq, g, beta, bq;
+        for (size_t il = 0; il < n_layers; ++il) {
+            auto & b = m->kvb[il];
+            read_f32(b.wq, wq);
+            read_f32(b.norm, g);
+            read_f32(b.norm_b, beta);
+            read_f32(b.bq, bq);
+            const int64_t W = b.wq->ne[0], Q = b.wq->ne[1];
+            GGML_ASSERT((int64_t) g.size() == W && (int64_t) beta.size() == W && (int64_t) bq.size() == Q);
+            for (int64_t j = 0; j < Q; ++j) {
+                double acc = bq[j];
+                float * row = wq.data() + j * W;
+                for (int64_t i = 0; i < W; ++i) {
+                    acc += (double) row[i] * (double) beta[i];
+                    row[i] = (float) ((double) row[i] * (double) g[i]);
+                }
+                bq[j] = (float) acc;
+            }
+            if (b.wq->type == GGML_TYPE_F32) {
+                ggml_backend_tensor_set(made[il].first, wq.data(), 0, wq.size() * sizeof(float));
+            } else {
+                h.resize(wq.size());
+                ggml_fp32_to_fp16_row(wq.data(), h.data(), (int64_t) wq.size());
+                ggml_backend_tensor_set(made[il].first, h.data(), 0, h.size() * sizeof(ggml_fp16_t));
+            }
+            ggml_backend_tensor_set(made[il].second, bq.data(), 0, bq.size() * sizeof(float));
+        }
+        for (size_t il = 0; il < n_layers; ++il) {
+            m->kvb[il].wq_fold = made[il].first;
+            m->kvb[il].bq_fold = made[il].second;
+        }
+        kvb_fold_ctxs.push_back(std::move(ctx));
+        kvb_fold_bufs.push_back(std::move(buf));
+        kvb_folded = (int) n_layers;
+        LLAMA_LOG_INFO("llama_shadow: KV-borrow: LayerNorm folded into the query projection at %zu layers (2 kernels fewer per layer; LLAMA_SHADOW_KVB_FOLD=0 to keep it apart)\n",
+                n_layers);
     }
 
     // Fused graph weights (params.fused_graph): stacked copies made once on the weights' buffer type. Q/K/V projections

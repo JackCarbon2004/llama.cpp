@@ -290,8 +290,14 @@ llama_model_gptoss_shadow::graph::graph(const llm_graph_params & params) : llm_g
         const int64_t G = m.kvb_kv_heads, H = (int64_t) m.kvb_kv_heads * m.kvb_r, D = m.kvb_head_dim;
         const uint32_t n_kv = link->caches[src.cache].n_kv;
 
-        ggml_tensor * xn = layer_norm(x, b.norm, b.norm_b);
-        ggml_tensor * q  = ggml_add(ctx0, shadow_mm(b.wq, xn), as_f32(b.bq));           // [H*D, T]
+        ggml_tensor * q;
+        if (b.wq_fold) {
+            // Wq(g * n + beta) + bq = (Wq diag(g)) n + (Wq beta + bq): the LayerNorm's affine is in the folded weights
+            q = ggml_add(ctx0, shadow_mm(b.wq_fold, ggml_norm(ctx0, x, hparams.f_norm_eps)), b.bq_fold);   // [H*D, T]
+        } else {
+            ggml_tensor * xn = layer_norm(x, b.norm, b.norm_b);
+            q = ggml_add(ctx0, shadow_mm(b.wq, xn), as_f32(b.bq));                         // [H*D, T]
+        }
         q = ggml_reshape_3d(ctx0, q, D, H, n_tokens);
         if (src.rope.n_rot > 0) {
             const auto & rp = src.rope;

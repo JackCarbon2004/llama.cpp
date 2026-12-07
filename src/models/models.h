@@ -2695,6 +2695,11 @@ struct llama_model_gptoss_shadow : public llama_model_inkling2_shadow {
         ggml_tensor * wo     = nullptr; // [G*r*D, W]
         ggml_tensor * bo     = nullptr; // [W]
         ggml_tensor * sinks  = nullptr; // [G*r] F32
+        // made once by llama_shadow (fold_kvb_norm): wq with the LayerNorm's weight folded into its columns, and bq plus
+        // wq times the LayerNorm's bias, so the graph needs only the normalization before the projection (2 fewer
+        // kernels per layer and token). Null: the graph applies norm and norm_b itself
+        ggml_tensor * wq_fold = nullptr;
+        ggml_tensor * bq_fold = nullptr;
     };
     uint32_t               kvb_kv_heads = 0;   // 0: no borrow
     uint32_t               kvb_head_dim = 0;
