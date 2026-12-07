@@ -1,6 +1,7 @@
 #include "llama-moe-cache.h"
 #include "llama-moe-clock.h"
 #include "llama-moe-inflight.h"
+#include "llama-moe-pump.h"
 
 #include "llama-graph.h"
 #include "llama-impl.h"
@@ -62,6 +63,13 @@ struct moe_cache_prefetch_batch {
     bool joined = false; // the compute stream has a dependency on this upload
     int32_t clock_id = -1; // LLAMA_MOE_CACHE_CLOCK: the batch's record
     std::shared_ptr<moe_cache_event_pool> pool; // set: the event goes back to this pool
+    // LLAMA_MOE_CACHE_PUMP: the pump's item for this (one-expert) batch. The event is recorded by the pump's worker
+    // once every chunk is queued, so nothing may wait on it before llama_moe_pump::hit / retire say so
+    llama_moe_pump_item_ptr item;
+    // LLAMA_MOE_CACHE_PUMP: the batch whose (abandoned or late) copy wrote this batch's slot last. The pump queues this
+    // batch's chunks behind it on its own stream, but if this batch's copy never starts, whoever writes the slot instead
+    // on another stream (the lookup that takes the expert back, or a demand miss that takes the slot) must wait for it
+    std::shared_ptr<moe_cache_prefetch_batch> pred;
     ~moe_cache_prefetch_batch() {
         if (pool && event) {
             pool->put(event.release());
@@ -103,7 +111,38 @@ struct moe_cache_prefetch_stats {
     // wait (llama_moe_clock::lookup_join: 0 = a hit, 1 = demand reuses a reserved slot, 2 = an expired one)
     llama_moe_clock * clock        = nullptr;
     int32_t           clock_lookup = -1;
+    // LLAMA_MOE_CACHE_PUMP (llama-moe-pump.h): set while a lookup plans
+    llama_moe_pump * pump = nullptr;
+    size_t  pump_inplace  = 0; // hits on an expert the pump had not started: copied by the lookup itself (a demand copy)
+    size_t  pump_urgent   = 0; // hits on the expert the pump was copying
+    size_t  pump_released = 0; // slots freed because their expert's copy was dropped or abandoned
 };
+
+// LLAMA_MOE_CACHE_PUMP: before anything waits on a batch's event. hit: the lookup selected the batch's expert; else its
+// slot is being given away. Returns the event the caller's stream must wait on before it reads or writes the slot, or
+// nullptr if there is none: the batch's own event once its copy is queued, or, if that copy never started, the event of
+// the copy that wrote the slot before it (pred). *inplace: the caller must copy the expert into its slot itself
+static ggml_backend_event_t moe_cache_pump_settle(moe_cache_prefetch_batch & batch, moe_cache_prefetch_stats & stats, bool hit, bool * inplace) {
+    if (inplace) {
+        *inplace = false;
+    }
+    if (!batch.item || !stats.pump) {
+        return batch.event.get(); // uploaded when it was issued
+    }
+    bool was_active = false;
+    const llama_moe_pump::hit_t r = hit ? stats.pump->hit(batch.item, &was_active) : stats.pump->retire(batch.item);
+    if (r == llama_moe_pump::hit_t::WAIT) {
+        stats.pump_urgent += hit && was_active ? 1 : 0;
+        return batch.event.get();
+    }
+    if (hit && r == llama_moe_pump::hit_t::TAKEN) {
+        stats.pump_inplace++;
+        if (inplace) {
+            *inplace = true;
+        }
+    }
+    return batch.pred ? batch.pred->event.get() : nullptr;
+}
 
 struct moe_cache_hint {
     int32_t layer;
@@ -145,6 +184,7 @@ struct moe_cache_lru {
     uint32_t seen_gen = 0;
     std::vector<int32_t> uniq;  // the distinct selected experts
     std::vector<int32_t> misses;
+    std::vector<std::pair<int32_t, int32_t>> inplace; // (expert, slot) of plan()'s hits the caller must copy itself
     std::vector<uint64_t> token_zero; // [n_tokens] zero slots used by each token
 
     void init(int32_t n_layer, int32_t n_expert, int32_t n_slots) {
@@ -199,6 +239,37 @@ struct moe_cache_lru {
         }
         tail[c] = s;
         list_of[s] = c;
+    }
+
+    // LLAMA_MOE_CACHE_PUMP: slot s holds no valid expert (its copy was dropped or abandoned): unmap its key and make it
+    // the first victim (the least recently used end of class 0, where victim() returns an unused slot at once)
+    void release(int32_t s) {
+        if (key_of[s] < 0) {
+            return;
+        }
+        slot_map[key_layer(key_of[s])][key_expert(key_of[s])] = empty;
+        key_of[s] = -1;
+        n_filled--;
+        const int from = list_of[s];
+        if (prev[s] >= 0) {
+            next[prev[s]] = next[s];
+        } else {
+            head[from] = next[s];
+        }
+        if (next[s] >= 0) {
+            prev[next[s]] = prev[s];
+        } else {
+            tail[from] = prev[s];
+        }
+        prev[s] = -1;
+        next[s] = head[0];
+        if (head[0] >= 0) {
+            prev[head[0]] = s;
+        } else {
+            tail[0] = s;
+        }
+        head[0] = s;
+        list_of[s] = 0;
     }
 
     // key = index of an expert of a layer in crf and last_use
@@ -279,21 +350,29 @@ struct moe_cache_lru {
         return evicted;
     }
 
-    void consume(int32_t s, ggml_backend_t backend, moe_cache_prefetch_stats & stats) {
+    // returns true if the caller must copy the expert into slot s itself (LLAMA_MOE_CACHE_PUMP: its prefetch was
+    // queued but not started)
+    bool consume(int32_t s, ggml_backend_t backend, moe_cache_prefetch_stats & stats) {
         if (prefetched.empty() || !prefetched[s].batch) {
-            return;
+            return false;
         }
         auto & batch = prefetched[s].batch;
+        bool inplace = false;
         if (!batch->joined) {
-            if (stats.clock && batch->clock_id >= 0) {
-                stats.clock->lookup_join(stats.clock_lookup, batch->clock_id, 0);
+            if (ggml_backend_event_t ev = moe_cache_pump_settle(*batch, stats, true, &inplace)) {
+                if (stats.clock && batch->clock_id >= 0) {
+                    stats.clock->lookup_join(stats.clock_lookup, batch->clock_id, 0);
+                }
+                ggml_backend_event_wait(backend, ev);
+                stats.waits++;
             }
-            ggml_backend_event_wait(backend, batch->event.get());
             batch->joined = true;
-            stats.waits++;
         }
-        stats.used++;
+        if (!inplace) {
+            stats.used++;
+        }
         batch.reset();
+        return inplace;
     }
 
     struct fill {
@@ -335,13 +414,19 @@ struct moe_cache_lru {
 
         // update the CRF of all selected experts and promote hits before choosing victims for misses
         misses.clear();
+        inplace.clear();
         for (int32_t e : uniq) {
             const int32_t key = make_key(il, e);
             use(il, key);
             if (slots[e] < n_slots) {
-                consume(slots[e], backend, stats);
+                // LLAMA_MOE_CACHE_PUMP: a prefetch that was queued but not started is this lookup's to copy, into the
+                // slot it reserved: a miss in all but the slot
+                if (consume(slots[e], backend, stats)) {
+                    inplace.push_back({ e, slots[e] });
+                } else {
+                    n_hit++;
+                }
                 move(slots[e], class_of(key));
-                n_hit++;
             } else {
                 misses.push_back(e);
             }
@@ -404,19 +489,29 @@ struct moe_cache_lru {
                 if (stats.clock && batch->clock_id >= 0 && !batch->joined) {
                     stats.clock->lookup_join(stats.clock_lookup, batch->clock_id, 1);
                 }
-                const int64_t t0 = ggml_time_us();
-                ggml_backend_event_synchronize(batch->event.get());
-                stats.sync_wait_us += ggml_time_us() - t0;
+                // without the pump: as before, the CPU waits for the upload. LLAMA_MOE_CACHE_PUMP: the pump stops
+                // writing the slot first, and a copy that never started needs no wait
+                ggml_backend_event_t ev = batch->event.get();
+                if (batch->item) {
+                    ev = batch->joined ? nullptr : moe_cache_pump_settle(*batch, stats, false, nullptr);
+                }
+                if (ev) {
+                    const int64_t t0 = ggml_time_us();
+                    ggml_backend_event_synchronize(ev);
+                    stats.sync_wait_us += ggml_time_us() - t0;
+                }
                 batch->joined = true;
                 stats.reuse_waits++;
             }
             if (!prefetched.empty() && prefetched[s].batch) {
                 auto & batch = prefetched[s].batch;
                 if (!batch->joined) {
-                    if (stats.clock && batch->clock_id >= 0) {
-                        stats.clock->lookup_join(stats.clock_lookup, batch->clock_id, 2);
+                    if (ggml_backend_event_t ev = moe_cache_pump_settle(*batch, stats, false, nullptr)) {
+                        if (stats.clock && batch->clock_id >= 0) {
+                            stats.clock->lookup_join(stats.clock_lookup, batch->clock_id, 2);
+                        }
+                        ggml_backend_event_wait(backend, ev);
                     }
-                    ggml_backend_event_wait(backend, batch->event.get());
                     batch->joined = true;
                     stats.reuse_waits++;
                 }
@@ -462,6 +557,38 @@ static bool llama_moe_cache_is_host_weight(const ggml_tensor * t) {
         ggml_backend_buffer_get_usage(t->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
         ggml_backend_buffer_is_host(t->buffer);
 }
+
+// LLAMA_MOE_CACHE_PUMP: a pump item and the cache slot its expert was given
+struct moe_cache_pump_item : llama_moe_pump_item {
+    int32_t ig   = -1;
+    int32_t slot = -1;
+};
+
+// LLAMA_MOE_CACHE_PUMP: the pump's link, a device's prefetch stream. Used by the pump's worker thread only (the compute
+// thread queues nothing on that stream while the pump is on); demand_done is recorded by the compute thread on its own
+// stream and only queried here
+struct moe_cache_pump_io : llama_moe_pump_io {
+    ggml_backend_t                      stream = nullptr;
+    std::vector<ggml_backend_event_ptr> pace;
+    ggml_backend_event_ptr              demand_done_ev;
+    ggml_backend_cuda_event_query_t     query = nullptr;
+
+    void copy(const llama_moe_pump_seg & seg, size_t off, size_t n) override {
+        ggml_backend_tensor_set_async(stream, (ggml_tensor *) seg.dst, (const uint8_t *) seg.src + off, seg.dst_off + off, n);
+    }
+    void mark(int i) override { ggml_backend_event_record(pace[i].get(), stream); }
+    bool reached(int i) override { return query(pace[i].get()) != 0; }
+    void record_done(void * done) override { ggml_backend_event_record((ggml_backend_event_t) done, stream); }
+    bool demand_done() override { return query(demand_done_ev.get()) != 0; }
+    // between polls of an event: a few microseconds without a driver call (every query takes the driver's lock, which the
+    // compute thread's kernel launches need too), yielding the core meanwhile
+    void relax() override {
+        const int64_t t0 = ggml_time_us();
+        do {
+            std::this_thread::yield();
+        } while (ggml_time_us() - t0 < 4);
+    }
+};
 
 }
 
@@ -863,6 +990,10 @@ struct llama_moe_cache::impl {
         // prefetch stream before that lookup's prefetch uploads; one event is enough, as the wait is queued before the
         // next record and captures the record it follows
         ggml_backend_event_ptr demand_done;
+        // LLAMA_MOE_CACHE_PUMP (llama-moe-pump.h): this device's prefetch uploads go through a worker thread, in chunks,
+        // behind the demand uploads. pump is declared after its io and destroyed (stopped) first
+        std::unique_ptr<moe_cache_pump_io> pump_io;
+        std::unique_ptr<llama_moe_pump>    pump;
     };
 
     // layers of the same device with the same expert tensor layout share the banks and the LRU of a group
@@ -957,6 +1088,18 @@ struct llama_moe_cache::impl {
     // LLAMA_MOE_CACHE_PREFETCH_GATE=1: a lookup's prefetch uploads wait (on the GPU) for its demand uploads
     bool prefetch_gate = false;
     bool gate_armed    = false; // the current lookup recorded its device's demand_done
+    // LLAMA_MOE_CACHE_PUMP=1: see llama-moe-pump.h. pump_cap: experts queued or in flight at most (the in-flight cap's
+    // value, default 3). pump_abort: a copy still in flight when its target lookup has passed is abandoned and its slot
+    // freed (LLAMA_MOE_CACHE_PUMP_LATE=abort, the default) or finished and kept (=finish). LLAMA_MOE_CACHE_HINT_TOPK=<k>:
+    // only the first k experts of a hint are prefetched (0: all)
+    bool   pump_on    = false;
+    bool   pump_abort = true;
+    size_t pump_cap   = 3;
+    size_t hint_topk  = 0;
+    // LLAMA_MOE_CACHE_REPLAY_TOKEN_LEAD=1: a replay issues no hint of a later token (a live predictor has none before
+    // the token is sampled); the lead then ends at the current token's last layer
+    bool   replay_token_lead = false;
+    std::vector<llama_moe_pump_item_ptr> pump_dropped, pump_aborting;
     uint64_t prefetch_lookup = 0;
     bool prefetch_eof = false;
     bool prefetch_enabled = false;
@@ -1472,6 +1615,8 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("llama_moe_cache: upload events: pool = %d, per expert = %d\n", pool ? 1 : 0, expert_events ? 1 : 0);
         }
 
+        init_pump(inflight_set);
+
         bool pageable = false;
         for (group & g : groups) {
             const device & d = devices[g.id];
@@ -1497,6 +1642,129 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_WARN("llama_moe_cache: some prefetch sources are outside CUDA_Host; pageable copies can limit overlap\n");
         }
         return true;
+    }
+
+    // LLAMA_MOE_CACHE_PUMP=1 (llama-moe-pump.h): prefetch uploads through a worker thread, in chunks, behind demand.
+    //   LLAMA_MOE_CACHE_PUMP_CHUNK_KIB  chunk size (default 2048)
+    //   LLAMA_MOE_CACHE_PUMP_DEPTH      chunks queued on the stream at most (default 1)
+    //   LLAMA_MOE_CACHE_PUMP_LATE       abort (default) | finish: a copy in flight when its target lookup has passed
+    //   LLAMA_MOE_CACHE_PREFETCH_INFLIGHT  experts queued or in flight at most (default 3 with the pump)
+    //   LLAMA_MOE_CACHE_HINT_TOPK       prefetch only the first k experts of a hint (default 0: all)
+    //   LLAMA_MOE_CACHE_REPLAY_TOKEN_LEAD=1  a replay does not look past the current token
+    void init_pump(bool inflight_set) {
+        auto env_on  = [](const char * name) { const char * v = getenv(name); return v && *v && std::atoi(v) != 0; };
+        auto env_num = [](const char * name, long def) {
+            const char * v = getenv(name);
+            if (!(v && *v)) {
+                return def;
+            }
+            char * end = nullptr;
+            const long x = std::strtol(v, &end, 10);
+            return *end || x < 0 ? def : x;
+        };
+        hint_topk         = (size_t) env_num("LLAMA_MOE_CACHE_HINT_TOPK", 0);
+        replay_token_lead = env_on("LLAMA_MOE_CACHE_REPLAY_TOKEN_LEAD");
+        if (hint_topk > 0 || replay_token_lead) {
+            LLAMA_LOG_INFO("llama_moe_cache: hint top-k = %zu (0: all), replay token lead = %d\n", hint_topk, replay_token_lead ? 1 : 0);
+        }
+        if (!env_on("LLAMA_MOE_CACHE_PUMP")) {
+            return;
+        }
+        device * dev = nullptr;
+        size_t n_dev = 0;
+        for (device & d : devices) {
+            if (d.prefetch_backend) {
+                dev = &d;
+                n_dev++;
+            }
+        }
+        const char * why = nullptr;
+        ggml_backend_cuda_event_query_t query = event_query;
+        if (n_dev != 1 || devices.size() != 1) {
+            why = "one cache device is supported";
+        } else {
+            const ggml_backend_dev_t gdev = ggml_backend_get_device(dev->backend);
+            // the worker thread makes CUDA calls without selecting a device, so the device must be the default one
+            if (std::strcmp(ggml_backend_dev_name(gdev), "CUDA0") != 0) {
+                why = "the cache device must be CUDA0";
+            } else if (!query) {
+                query = (ggml_backend_cuda_event_query_t) ggml_backend_reg_get_proc_address(ggml_backend_dev_backend_reg(gdev), "ggml_backend_cuda_event_query");
+                if (!query) {
+                    why = "no CUDA event query (needs 0013)";
+                }
+            }
+        }
+        if (why) {
+            LLAMA_LOG_WARN("llama_moe_cache: LLAMA_MOE_CACHE_PUMP ignored (%s)\n", why);
+            return;
+        }
+        const size_t chunk = (size_t) std::max(64L, env_num("LLAMA_MOE_CACHE_PUMP_CHUNK_KIB", 2048)) * 1024;
+        const int    depth = (int) std::min(8L, std::max(1L, env_num("LLAMA_MOE_CACHE_PUMP_DEPTH", 1)));
+        const char * late  = getenv("LLAMA_MOE_CACHE_PUMP_LATE");
+        pump_abort = !(late && std::strcmp(late, "finish") == 0);
+        pump_cap   = inflight_set && prefetch_inflight > 0 ? prefetch_inflight : 3;
+        // the pump has its own cap and holds: the stream FIFO's cap, the gate and the per-batch events do not apply
+        prefetch_inflight = 0;
+        prefetch_gate     = false;
+        expert_events     = true;
+        const ggml_backend_dev_t gdev = ggml_backend_get_device(dev->backend);
+        auto io = std::make_unique<moe_cache_pump_io>();
+        io->stream = dev->prefetch_backend.get();
+        io->query  = query;
+        io->demand_done_ev.reset(ggml_backend_event_new(gdev));
+        for (int i = 0; i < depth; ++i) {
+            io->pace.emplace_back(ggml_backend_event_new(gdev));
+        }
+        if (!io->demand_done_ev || std::any_of(io->pace.begin(), io->pace.end(), [](const ggml_backend_event_ptr & e) { return !e; })) {
+            LLAMA_LOG_WARN("llama_moe_cache: LLAMA_MOE_CACHE_PUMP ignored (cannot create its events)\n");
+            return;
+        }
+        if (!dev->event_pool) {
+            dev->event_pool = std::make_shared<moe_cache_event_pool>();
+        }
+        dev->pump_io = std::move(io);
+        dev->pump    = std::make_unique<llama_moe_pump>(chunk, depth);
+        dev->pump->start(dev->pump_io.get());
+        pump_on = true;
+        prefetch_stats.pump = dev->pump.get();
+        LLAMA_LOG_INFO("llama_moe_cache: pump: on, chunk = %zu KiB, depth = %d, cap = %zu experts queued or in flight, late = %s\n",
+            chunk / 1024, depth, pump_cap, pump_abort ? "abort" : "finish");
+    }
+
+    // LLAMA_MOE_CACHE_PUMP: the lookups up to `target` are behind us. A queued copy for one of them is dropped and its
+    // slot freed (nothing was written to it). The copy in flight is abandoned (pump_abort) and its slot freed too; its
+    // batch stays on the slot, so that whoever takes the slot next first lets the pump stop and waits for the chunks
+    // already queued (moe_cache_pump_settle)
+    void pump_sweep(int64_t target) {
+        for (device & d : devices) {
+            if (!d.pump) {
+                continue;
+            }
+            pump_dropped.clear();
+            pump_aborting.clear();
+            d.pump->drop_passed(target, pump_abort, pump_dropped, pump_aborting);
+            for (int pass = 0; pass < 2; ++pass) {
+                for (const auto & it : pass == 0 ? pump_dropped : pump_aborting) {
+                    const auto * pi = static_cast<const moe_cache_pump_item *>(it.get());
+                    group & g = groups[pi->ig];
+                    auto & ps = g.lru.prefetched[pi->slot];
+                    if (!ps.batch || ps.batch->item != it) {
+                        continue; // the slot was taken over meanwhile
+                    }
+                    ps.lookup = 0;
+                    if (pass == 0) {
+                        // nothing of this copy was written; the copy before it (pred) may still be on the stream, and
+                        // whoever takes the slot next waits for it
+                        std::shared_ptr<moe_cache_prefetch_batch> pred = std::move(ps.batch->pred);
+                        ps.batch = std::move(pred);
+                    }
+                    g.lru.release(pi->slot);
+                    prefetch_stats.pump_released++;
+                }
+            }
+            pump_dropped.clear();
+            pump_aborting.clear();
+        }
     }
 
     void init_prefetch_replay(const char * path, bool no_alloc) {
@@ -1550,6 +1818,9 @@ struct llama_moe_cache::impl {
 
     void reset_live_hints(uint64_t new_epoch) {
         live_queue.reset(new_epoch);
+        if (pump_on) {
+            pump_sweep(INT64_MAX); // the old sequence's queued copies
+        }
         // Release reservation protection for pending prefetches while keeping CUDA events alive for safe synchronization.
         for (group & g : groups) {
             for (auto & slot : g.lru.prefetched) {
@@ -1583,7 +1854,11 @@ struct llama_moe_cache::impl {
         prefetch_fills.clear();
         prefetch_batches.clear();
         std::shared_ptr<moe_cache_prefetch_batch> batch;
+        size_t i_hint = 0;
         for (int32_t e : hint_ids) {
+            if (hint_topk > 0 && i_hint++ >= hint_topk) {
+                break; // LLAMA_MOE_CACHE_HINT_TOPK
+            }
             if (e < 0 || e >= g.lru.n_expert || g.lru.slot_map[il][e] < g.n_slots) {
                 continue;
             }
@@ -1620,10 +1895,61 @@ struct llama_moe_cache::impl {
             if (g.lru.replace(il, e, s, c)) {
                 prefetch_stats.prefetch_evictions++;
             }
+            if (pump_on && d.pump) {
+                // LLAMA_MOE_CACHE_PUMP: that order only holds for what is already on the stream. The slot's previous
+                // copy may be queued or in flight in the pump: it is stopped here, and if it wrote anything the new
+                // batch remembers it (pred), in case the new copy is done by another stream after all
+                auto & old = g.lru.prefetched[s].batch;
+                if (old && !old->joined) {
+                    if (old->item) {
+                        if (prefetch_stats.pump->retire(old->item) == llama_moe_pump::hit_t::WAIT) {
+                            batch->pred = old;
+                        } else {
+                            batch->pred = old->pred;
+                        }
+                    } else {
+                        batch->pred = old;
+                    }
+                    if (batch->pred) {
+                        batch->pred->pred.reset(); // one is enough: its event follows everything queued before it
+                    }
+                }
+            }
             g.lru.prefetched[s] = {batch, dest_lookup};
             prefetch_fills.push_back({e, s});
         }
         if (prefetch_fills.empty()) {
+            return true;
+        }
+
+        if (pump_on && d.pump) {
+            // LLAMA_MOE_CACHE_PUMP: hand each expert to the pump (one item and one event per expert, in hint order).
+            // Its event is recorded by the pump's worker after the last chunk is queued
+            size_t bytes = 0;
+            for (size_t i = 0; i < prefetch_fills.size(); ++i) {
+                const moe_cache_lru::fill & f = prefetch_fills[i];
+                auto item = std::make_shared<moe_cache_pump_item>();
+                for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                    const ggml_tensor * w = l.experts[ip];
+                    const size_t expert_size = w->nb[2];
+                    item->segs.push_back({ g.banks[ip], f.slot*expert_size, (const uint8_t *) w->data + f.expert*expert_size, expert_size });
+                    bytes += expert_size;
+                }
+                item->target = (int64_t) dest_lookup;
+                item->rank   = (int32_t) i;
+                item->done   = prefetch_batches[i]->event.get();
+                item->keep   = prefetch_batches[i];
+                item->ig     = (int32_t) (&g - groups.data());
+                item->slot   = f.slot;
+                prefetch_batches[i]->item = item;
+                d.pump->push(item);
+            }
+            prefetch_batches.clear();
+            prefetch_stats.issued += prefetch_fills.size();
+            prefetch_stats.bytes  += bytes;
+            if (n_uploaded) {
+                *n_uploaded = prefetch_fills.size();
+            }
             return true;
         }
 
@@ -1709,7 +2035,22 @@ struct llama_moe_cache::impl {
     void begin_issue() {
         std::fill(inflight_room.begin(), inflight_room.end(), -1);
     }
+    bool capped() const {
+        return prefetch_inflight > 0 || pump_on;
+    }
     size_t inflight_left(int32_t dev) {
+        if (pump_on && dev >= 0 && devices[dev].pump) {
+            // LLAMA_MOE_CACHE_PUMP: room under the pump's cap (experts queued or in flight), asked once per issue call
+            int64_t & room = inflight_room[dev];
+            if (room < 0) {
+                const size_t occ = devices[dev].pump->occupancy();
+                prefetch_stats.inflight_issues      += 1;
+                prefetch_stats.inflight_pending_sum += occ;
+                prefetch_stats.inflight_full        += occ >= pump_cap ? 1 : 0;
+                room = (int64_t) (pump_cap > occ ? pump_cap - occ : 0);
+            }
+            return (size_t) room;
+        }
         if (prefetch_inflight == 0 || dev < 0) {
             return SIZE_MAX;
         }
@@ -1737,14 +2078,14 @@ struct llama_moe_cache::impl {
         if (prefetch_budget > 0) {
             left -= std::min(left, n_up);
         }
-        if (prefetch_inflight > 0 && dev >= 0) {
+        if (capped() && dev >= 0) {
             inflight_room[dev] -= (int64_t) std::min(room, n_up);
         }
         if (!cut) {
             return false;
         }
         // the cap passed was min(budget left, room): the smaller one cut it (a tie counts as the in-flight cap's)
-        const bool by_inflight = prefetch_inflight > 0 && room <= (prefetch_budget > 0 ? left + n_up : SIZE_MAX);
+        const bool by_inflight = capped() && room <= (prefetch_budget > 0 ? left + n_up : SIZE_MAX);
         if (by_inflight) {
             prefetch_stats.inflight_carried++;
             prefetch_stats.inflight_unstarted += unstarted && first_issue ? 1 : 0;
@@ -1763,13 +2104,13 @@ struct llama_moe_cache::impl {
         clock_issue_visit = cur_visit;
         clock_pumped      = current_layer < 0; // pump_live_prefetch, at the sampling hook
         begin_issue();
-        const bool limited = prefetch_budget > 0 || prefetch_inflight > 0;
+        const bool limited = prefetch_budget > 0 || capped();
         size_t left = prefetch_budget > 0 ? prefetch_budget : SIZE_MAX;
         bool   cut_budget = false, cut_inflight = false;
         for (const auto & item : live_issued) {
             size_t n_up = 0;
             bool   cut  = false;
-            const int32_t dev  = prefetch_inflight > 0 ? prefetch_device_of(item.target_slot) : -1;
+            const int32_t dev  = capped() ? prefetch_device_of(item.target_slot) : -1;
             const size_t  room = inflight_left(dev);
             const bool ok = issue_hint_upload(current_group, current_layer, item.target_slot, item.ids, prefetch_lookup + item.lead,
                         item.pos, item.visit, (int32_t) item.lead, std::min(left, room), &n_up, &cut);
@@ -1890,7 +2231,7 @@ struct llama_moe_cache::impl {
         }
     }
 
-    void issue_prefetch(const group & current_group, int32_t current_layer) {
+    void issue_prefetch(const group & current_group, int32_t current_layer, int32_t current_layer_slot) {
         read_hints(prefetch_lead);
         if (prefetch_file && prefetch_eof && hints.empty()) {
             stop_prefetch("end of MCT1 file");
@@ -1900,14 +2241,20 @@ struct llama_moe_cache::impl {
         clock_issue_visit = clock_visit;
         clock_pumped      = false;
         begin_issue();
-        const bool limited = prefetch_budget > 0 || prefetch_inflight > 0;
+        const bool limited = prefetch_budget > 0 || capped();
         size_t left = prefetch_budget > 0 ? prefetch_budget : SIZE_MAX;
         bool   cut_budget = false, cut_inflight = false;
-        for (size_t i = 0; i < hints.size(); ++i) {
+        // LLAMA_MOE_CACHE_REPLAY_TOKEN_LEAD: only the current token's later layers (a single-token lookup of layer il
+        // has layers.size() - 1 - il lookups left in its token)
+        size_t n_hints = hints.size();
+        if (replay_token_lead && current_layer >= 0 && ubatch_info.single_decode) {
+            n_hints = std::min(n_hints, layers.size() - 1 - (size_t) current_layer_slot);
+        }
+        for (size_t i = 0; i < n_hints; ++i) {
             const moe_cache_hint & hint = hints[i];
             size_t n_up = 0;
             bool   cut  = false;
-            const int32_t dev  = prefetch_inflight > 0 ? prefetch_device_of(hint.layer) : -1;
+            const int32_t dev  = capped() ? prefetch_device_of(hint.layer) : -1;
             const size_t  room = inflight_left(dev);
             // the replay's target is i + 1 lookups ahead (its visit and token follow from the lookup order); a hint cut
             // by the budget or the in-flight cap is issued again at the next lookup, as every lookup issues its whole
@@ -1933,6 +2280,11 @@ struct llama_moe_cache::impl {
     }
 
     ~impl() {
+        for (device & d : devices) {
+            if (d.pump) {
+                d.pump->stop(); // before its stream is synchronized and freed
+            }
+        }
         for (device & d : devices) {
             if (d.prefetch_backend) {
                 ggml_backend_synchronize(d.prefetch_backend.get());
@@ -2092,7 +2444,11 @@ struct llama_moe_cache::impl {
 
         if (!g.lru.prefetched.empty()) {
             for (int64_t i = 0; i < n; ++i) {
-                g.lru.consume(slots[e] + i, backend, prefetch_stats);
+                if (g.lru.consume(slots[e] + i, backend, prefetch_stats)) {
+                    // LLAMA_MOE_CACHE_PUMP: its prefetch had not started; copy it into its slot before it is read
+                    one_fill.assign(1, { (int32_t) (e + i), (int32_t) (slots[e] + i) });
+                    stats_copy.bytes += upload(backend, layers[b.il], g, one_fill);
+                }
             }
         }
 
@@ -2176,6 +2532,13 @@ struct llama_moe_cache::impl {
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
         ggml_backend_synchronize(backend);
 
+        // LLAMA_MOE_CACHE_PUMP: from here until this lookup's demand uploads are done the pump queues no further chunk
+        // (released at once below if the lookup has nothing to upload)
+        llama_moe_pump * pump = pump_on ? devices[g.id].pump.get() : nullptr;
+        if (pump) {
+            pump->hold_begin();
+        }
+
         int64_t t_sync = 0;
         if (clock_lookup >= 0) {
             t_sync = ggml_time_us();
@@ -2239,7 +2602,20 @@ struct llama_moe_cache::impl {
         }
 
         const int64_t t_up0 = clock_lookup >= 0 ? ggml_time_us() : 0;
+        // LLAMA_MOE_CACHE_PUMP: the selected experts whose prefetch was queued but not started are uploaded here, into
+        // the slots they were given (counted with the misses: each is a blocking demand copy)
+        for (const auto & pr : g.lru.inplace) {
+            fills.push_back({ pr.first, pr.second });
+        }
         const size_t bytes = upload(backend, l, g, fills);
+        if (pump) {
+            if (fills.empty()) {
+                pump->hold_cancel();
+            } else {
+                ggml_backend_event_record(devices[g.id].pump_io->demand_done_ev.get(), backend);
+                pump->hold_end();
+            }
+        }
         if (clock_lookup >= 0) {
             clock_cpu.demand_upload = ggml_time_us() - t_up0;
         }
@@ -2272,8 +2648,11 @@ struct llama_moe_cache::impl {
             clock->lookup_end(clock_lookup, backend, (int32_t) n_hit, (int32_t) (fills.size() + cpu.size()), bytes);
         }
 
+        if (pump_on) {
+            pump_sweep((int64_t) prefetch_lookup); // copies queued for this lookup or an earlier one were not needed
+        }
         if (prefetch_mode == prefetch_mode_t::REPLAY && prefetch_file) {
-            issue_prefetch(g, ic);
+            issue_prefetch(g, ic, il);
             prefetch_lookup++;
         } else if (prefetch_mode == prefetch_mode_t::LIVE) {
             if (live_visit >= 0) {
@@ -2343,6 +2722,21 @@ struct llama_moe_cache::impl {
             if (prefetch_gate) {
                 LLAMA_LOG_INFO("llama_moe_cache: prefetch gate: demand records = %zu, gate waits = %zu\n",
                     prefetch_stats.gate_records, prefetch_stats.gate_waits);
+            }
+            for (const device & d : devices) {
+                if (!d.pump) {
+                    continue;
+                }
+                const llama_moe_pump_stats ps = d.pump->stats();
+                const size_t n_iss = prefetch_stats.inflight_issues;
+                LLAMA_LOG_INFO("llama_moe_cache: pump: pushed = %llu, copied = %llu, taken back at a hit (copied by the lookup) = %llu, in flight at a hit = %llu, dropped unstarted = %llu, abandoned = %llu, finished late = %llu, slots freed = %zu\n",
+                    (unsigned long long) ps.pushed, (unsigned long long) ps.enqueued, (unsigned long long) ps.taken_hit,
+                    (unsigned long long) ps.urgent, (unsigned long long) ps.dropped, (unsigned long long) ps.aborted,
+                    (unsigned long long) ps.finished_late, prefetch_stats.pump_released);
+                LLAMA_LOG_INFO("llama_moe_cache: pump: chunks = %llu (%.2f MiB), demand holds = %llu (worker found %llu, waited %.3f ms), worker active = %.3f ms, lookups waited %.3f ms for the worker, occupancy at issue = %.3f of %zu (mean of %zu issues, %zu full)\n",
+                    (unsigned long long) ps.chunks, ps.bytes / 1024.0 / 1024.0, (unsigned long long) ps.holds,
+                    (unsigned long long) ps.hold_waits, ps.held_us / 1000.0, ps.active_us / 1000.0, ps.settle_us / 1000.0,
+                    n_iss > 0 ? (double) prefetch_stats.inflight_pending_sum / n_iss : 0.0, pump_cap, n_iss, prefetch_stats.inflight_full);
             }
             for (const device & d : devices) {
                 if (d.event_pool) {

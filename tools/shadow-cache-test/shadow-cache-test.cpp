@@ -1261,6 +1261,12 @@ bool test_clock_full() {
     return true;
 }
 
+} // namespace
+
+#include "pump-test.h"
+
+namespace {
+
 void run_test(const char * name, bool ok) {
     if (ok) {
         std::printf("[PASS] %s\n", name);
@@ -1306,6 +1312,15 @@ int main(int argc, char ** argv) {
     run_test("inflight_fifo",                  test_inflight_fifo());
     run_test("inflight_cap",                   test_inflight_cap());
     run_test("inflight_carry",                 test_inflight_carry());
+    run_test("pump_order_and_chunks",          pump_test::test_order_and_chunks());
+    run_test("pump_depth_pacing",              pump_test::test_depth_pacing());
+    run_test("pump_hold",                      pump_test::test_hold());
+    run_test("pump_hold_defers_choice",        pump_test::test_hold_defers_choice());
+    run_test("pump_hit_takes_queued",          pump_test::test_hit_takes_queued());
+    run_test("pump_hit_hurries_active",        pump_test::test_hit_hurries_active());
+    run_test("pump_retire",                    pump_test::test_retire());
+    run_test("pump_drop_passed",               pump_test::test_drop_passed());
+    run_test("pump_stress",                    pump_test::test_stress());
     run_test("sparse_gaps_no_compression",     test_sparse_gaps_no_compression());
     run_test("validation_alias_and_empty",     test_validation_alias_and_empty_hints());
     run_test("supersede_and_passed_retire",    test_supersede_and_passed_retirement());
