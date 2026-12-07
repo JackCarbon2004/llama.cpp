@@ -815,6 +815,7 @@ struct llama_rope_params {
     float attn_factor = 0.0f;
     float beta_fast   = 0.0f;
     float beta_slow   = 0.0f;
+    bool  truncate    = true; // YaRN correction range rounded to whole dims (llama_hparams::yarn_truncate)
 
     ggml_tensor * factors = nullptr;
     ggml_tensor * k_norm  = nullptr; // K norm weight applied after RoPE, a K-shift has to undo it

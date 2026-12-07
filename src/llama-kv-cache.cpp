@@ -2147,9 +2147,10 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
                 ggml_row_size(k->type, n_embd_k_gqa),
                 ggml_row_size(k->type, rp.n_offs));
 
-        return ggml_rope_ext_inplace(ctx, k_rope,
+        ggml_tensor * res = ggml_rope_ext_inplace(ctx, k_rope,
                 shift, rp.factors, rp.n_rot, rope_type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
                 rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
+        return rp.truncate ? res : ggml_rope_set_truncate(res, false);
     }
 
     // convert to f32 -> RoPE -> convert back, on whole rows as a head is not always a multiple of the block size
@@ -2168,6 +2169,9 @@ ggml_tensor * llama_kv_cache::build_rope_shift(
     tmp = ggml_rope_ext(ctx, tmp,
             shift, rp.factors, rp.n_rot, rope_type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
             rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
+    if (!rp.truncate) {
+        tmp = ggml_rope_set_truncate(tmp, false);
+    }
     if (rp.n_offs > 0) {
         tmp = ggml_rope_set_offset(tmp, rp.n_offs);
     }

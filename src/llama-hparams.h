@@ -179,6 +179,10 @@ struct llama_hparams {
     float    yarn_attn_factor =  1.0f;
     float    yarn_beta_fast   = 32.0f;
     float    yarn_beta_slow   =  1.0f;
+    // YaRN's correction range rounded outwards to whole dims (ggml's default) or not. The GGUF may say
+    // (rope.scaling.yarn_truncate; gpt-oss: false), but it is only followed on request: LLAMA_ROPE_YARN_TRUNCATE in
+    // llama-model.cpp. true keeps every earlier run's numerics
+    bool     yarn_truncate    = true;
 
     std::array<int, 4> rope_sections;
 

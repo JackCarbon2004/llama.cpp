@@ -1632,6 +1632,28 @@ void llama_model_base::load_hparams(llama_model_loader & ml) {
 
     hparams.n_ctx_orig_yarn = hparams.n_ctx_train;
     ml.get_key(LLM_KV_ROPE_SCALING_ORIG_CTX_LEN, hparams.n_ctx_orig_yarn, false);
+    {
+        // YaRN's correction range. This tree always rounded it outwards (ggml's default), whatever the GGUF says; gpt-oss's
+        // HF config and its GGUF say truncate = false, and the reference implementation (and every route recorded from
+        // it) follows that. LLAMA_ROPE_YARN_TRUNCATE=gguf follows the file (as before if it has no such key), =0 / =1
+        // force a convention; unset keeps the earlier numerics bit for bit. It changes the model's own attention.
+        bool in_file = true;
+        const bool has_key = ml.get_key(LLM_KV_ROPE_SCALING_YARN_TRUNCATE, in_file, false);
+        const char * env = getenv("LLAMA_ROPE_YARN_TRUNCATE");
+        const std::string want = env ? env : "";
+        if (want == "gguf") {
+            hparams.yarn_truncate = has_key ? in_file : true;
+        } else if (want == "0" || want == "1") {
+            hparams.yarn_truncate = want == "1";
+        }
+        if (has_key && in_file != hparams.yarn_truncate) {
+            LLAMA_LOG_WARN("%s: the file says rope.scaling.yarn_truncate = %s, the graph uses %s (LLAMA_ROPE_YARN_TRUNCATE=gguf follows the file)\n",
+                    __func__, in_file ? "true" : "false", hparams.yarn_truncate ? "true" : "false");
+        } else if (!want.empty()) {
+            LLAMA_LOG_INFO("%s: rope.scaling.yarn_truncate = %s (LLAMA_ROPE_YARN_TRUNCATE=%s%s)\n", __func__,
+                    hparams.yarn_truncate ? "true" : "false", want.c_str(), has_key ? "" : "; the file has no such key");
+        }
+    }
 
     // rope_freq_base (optional)
     hparams.rope_freq_base_train = 10000.0f;
@@ -3010,6 +3032,7 @@ llama_rope_params llama_model::get_rope_params(const llama_cparams & cparams, in
     res.attn_factor = cparams.yarn_attn_factor;
     res.beta_fast   = cparams.yarn_beta_fast;
     res.beta_slow   = cparams.yarn_beta_slow;
+    res.truncate    = hparams.yarn_truncate;
     res.factors     = get_rope_factors(cparams, il);
 
     return res;

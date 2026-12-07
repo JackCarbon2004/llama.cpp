@@ -303,6 +303,9 @@ llama_model_gptoss_shadow::graph::graph(const llm_graph_params & params) : llm_g
             const auto & rp = src.rope;
             q = ggml_rope_ext(ctx0, q, inp_kvb->pos, rp.factors, rp.n_rot, rp.type, rp.n_ctx_orig, rp.freq_base,
                     rp.freq_scale, rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
+            if (!rp.truncate) {
+                q = ggml_rope_set_truncate(q, false);   // the target's own YaRN convention (LLAMA_ROPE_YARN_TRUNCATE)
+            }
         }
         if (src.k_rot) {
             q = llama_mul_mat_hadamard(ctx0, q, src.k_rot);   // the cache keeps keys rotated (quantized K)

@@ -1807,14 +1807,16 @@ static ggml_tensor * build_rope_impl(ggml_context * ctx, ggml_tensor * cur, ggml
         int sections[GGML_MROPE_SECTIONS];
         std::copy(hparams.rope_sections.begin(), hparams.rope_sections.end(), sections);
 
-        return ggml_rope_multi(ctx, cur, pos, rp.factors,
+        ggml_tensor * res = ggml_rope_multi(ctx, cur, pos, rp.factors,
                 rp.n_rot, sections, rp.type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
                 rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
+        return rp.truncate ? res : ggml_rope_set_truncate(res, false);
     }
 
-    return ggml_rope_ext(ctx, cur, pos, rp.factors,
+    ggml_tensor * res = ggml_rope_ext(ctx, cur, pos, rp.factors,
             rp.n_rot, rp.type, rp.n_ctx_orig, rp.freq_base, rp.freq_scale,
             rp.ext_factor, rp.attn_factor, rp.beta_fast, rp.beta_slow);
+    return rp.truncate ? res : ggml_rope_set_truncate(res, false);
 }
 
 ggml_tensor * llm_graph_context::build_rope(ggml_tensor * cur, ggml_tensor * pos, int il) const {
