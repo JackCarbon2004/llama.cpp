@@ -75,6 +75,7 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/shadow-head.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -6343,10 +6344,35 @@ static void ggml_backend_cuda_device_get_props(ggml_backend_dev_t dev, ggml_back
     };
 }
 
+// params: optional "stream_priority=low|high|<int>" (low = CUDA's least priority, high = its greatest); only the
+// backend created with it is affected, every other backend keeps the default streams
 static ggml_backend_t ggml_backend_cuda_device_init_backend(ggml_backend_dev_t dev, const char * params) {
-    GGML_UNUSED(params);
     ggml_backend_cuda_device_context * ctx = (ggml_backend_cuda_device_context *)dev->context;
-    return ggml_backend_cuda_init(ctx->device);
+    ggml_backend_t backend = ggml_backend_cuda_init(ctx->device);
+    const char * key = params ? strstr(params, "stream_priority=") : nullptr;
+    if (backend && key) {
+        const char * v = key + strlen("stream_priority=");
+        int least = 0, greatest = 0;
+        ggml_cuda_set_device(ctx->device);
+        CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+        int prio = 0;
+        if (strncmp(v, "low", 3) == 0) {
+            prio = least;
+        } else if (strncmp(v, "high", 4) == 0) {
+            prio = greatest;
+        } else {
+            prio = std::max(greatest, std::min(least, atoi(v)));
+        }
+        // create this context's streams now, at that priority: stream() only creates missing ones, so every stream
+        // this backend uses keeps the priority and no other backend is touched
+        auto * cctx = (ggml_backend_cuda_context *) backend->context;
+        for (int s = 0; s < GGML_CUDA_MAX_STREAMS; ++s) {
+            CUDA_CHECK(cudaStreamCreateWithPriority(&cctx->streams[ctx->device][s], cudaStreamNonBlocking, prio));
+        }
+        GGML_LOG_INFO("%s: %s streams at priority %d (device range %d least .. %d greatest)\n", __func__,
+                ggml_backend_name(backend), prio, least, greatest);
+    }
+    return backend;
 }
 
 static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_buffer_type(ggml_backend_dev_t dev) {
@@ -6912,6 +6938,40 @@ static ggml_backend_event_t ggml_backend_cuda_device_event_new(ggml_backend_dev_
 #endif
 }
 
+// The live shadow's early-anchor provisional head (ggml-cuda.h, ggml_cuda_shadow_head_args): one fused kernel queued on the
+// backend's current stream. Only callers that ask for it through ggml_backend_reg_get_proc_address(reg,
+// "ggml_backend_cuda_shadow_head") use it (llama-shadow-heads.cpp).
+static bool ggml_backend_cuda_shadow_head(ggml_backend_t backend, const ggml_cuda_shadow_head_args * args) {
+    if (!backend || !args || !ggml_backend_is_cuda(backend)) {
+        return false;
+    }
+    ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(cuda_ctx->device);
+    return ggml_cuda_shadow_head_launch(cuda_ctx->stream(), *args);
+}
+
+// An event created with cudaEventBlockingSync: ggml_backend_event_synchronize then sleeps the calling thread instead of
+// spinning a CPU core. Only callers that ask for it through ggml_backend_reg_get_proc_address(reg,
+// "ggml_backend_cuda_event_new_blocking") get one (the live shadow's chunk events); freed by ggml_backend_event_free.
+static ggml_backend_event_t ggml_backend_cuda_event_new_blocking(ggml_backend_dev_t dev) {
+#ifdef GGML_CUDA_NO_PEER_COPY
+    GGML_UNUSED(dev);
+    return nullptr;
+#else
+    ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *)dev->context;
+
+    ggml_cuda_set_device(dev_ctx->device);
+
+    cudaEvent_t event;
+    CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming | cudaEventBlockingSync));
+
+    return new ggml_backend_event {
+        /* .device  = */ dev,
+        /* .context = */ event,
+    };
+#endif
+}
+
 // The MoE cache clock's timing events (ggml-cuda-clock.h): reached only through ggml_backend_reg_get_proc_address.
 static ggml_backend_event_t ggml_backend_cuda_event_new_timing(ggml_backend_dev_t dev) {
 #ifdef GGML_CUDA_NO_PEER_COPY
@@ -7099,6 +7159,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
     }
+    if (strcmp(name, "ggml_backend_cuda_shadow_head") == 0) {
+        return (void *)ggml_backend_cuda_shadow_head;
+    }
     if (strcmp(name, "ggml_backend_cuda_event_new_timing") == 0) {
         return (void *)ggml_backend_cuda_event_new_timing;
     }
@@ -7107,6 +7170,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_cuda_event_elapsed_ms") == 0) {
         return (void *)ggml_backend_cuda_event_elapsed_ms;
+    }
+    if (strcmp(name, "ggml_backend_cuda_event_new_blocking") == 0) {
+        return (void *)ggml_backend_cuda_event_new_blocking;
     }
     return nullptr;
 }

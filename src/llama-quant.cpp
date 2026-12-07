@@ -325,12 +325,17 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     }
 
     // inkling2: short conv kernels, clip scales, residual mix queries, the relative bias projection and the loop tensors
-    if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP) {
+    // (the live shadow, inkling2_shadow, shares the residual queries and loop gates, and keeps its anchor adapters as
+    // they are: only its projections, experts and token embedding are worth quantizing)
+    if (arch == LLM_ARCH_INKLING2 || arch == LLM_ARCH_INKLING2_LOOP || arch == LLM_ARCH_INKLING2_SHADOW) {
         quantize &= name.find("_conv.weight")         == std::string::npos;
         quantize &= name.find("_clip.weight")         == std::string::npos;
         quantize &= name.find("_res_query.weight")    == std::string::npos;
         quantize &= name.find("attn_rel_bias.weight") == std::string::npos;
         quantize &= name.find(".loop_")               == std::string::npos;
+    }
+    if (arch == LLM_ARCH_INKLING2_SHADOW) {
+        quantize &= name.rfind("anchor.", 0) == std::string::npos;
     }
 
     // zaya1: the top-1 router and the grouped conv kernels stay F32

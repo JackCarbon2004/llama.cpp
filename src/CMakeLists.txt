@@ -31,6 +31,8 @@ set(LLAMA_CORE_SOURCES
     llama-moe-cache.cpp
     llama-moe-clock.cpp
     llama-shadow.cpp
+    llama-anchor-taps.cpp
+    llama-shadow-heads.cpp
     llama-memory-hybrid.cpp
     llama-memory-hybrid-iswa.cpp
     llama-memory-hybrid-idx.cpp

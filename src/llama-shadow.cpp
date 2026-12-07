@@ -10,6 +10,7 @@
 #include "llama-model.h"
 #include "models/models.h"
 
+#include "ggml-alloc.h"
 #include "ggml-cpp.h"
 #include "gguf.h"
 
@@ -21,6 +22,15 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+
+// type of the expert matrices (most of a shadow GGUF), else the token embedding's
+static ggml_type weight_type_of(const llama_model * m) {
+    const auto * s = static_cast<const llama_model_inkling2_shadow *>(m);
+    if (s && !s->layers.empty() && s->layers[0].ffn_up_exps) {
+        return s->layers[0].ffn_up_exps->type;
+    }
+    return m && m->tok_embd ? m->tok_embd->type : GGML_TYPE_F32;
+}
 
 struct llama_shadow::impl {
     llama_shadow_params params;
@@ -63,6 +73,55 @@ struct llama_shadow::impl {
     std::vector<float>      logit_scratch;       // multi-token topk_logits readback
     llama_shadow_eval_profile prof;
 
+    // Line A: device store of projected anchors (one [anchor_dim, rows] tensor per injected anchor) and its producer
+    ggml_context_ptr              anchor_ctx;
+    ggml_backend_buffer_ptr       anchor_buf;
+    uint32_t                      n_anchor_rows = 0;
+    llama_shadow_anchor_source *  anchor_src    = nullptr;
+    // staged release: the anchors to wait for right after chunk c is queued (its end is their first reader)
+    std::vector<std::vector<int32_t>> anchor_wait_after_chunk;
+    llama_pos                         anchor_pos_end = 0;
+    llama_pos                         pos_offset     = 0;   // LLAMA_SHADOW_SLIDE: target position = shadow position + this
+
+    bool prepare_anchor_waits(const llama_ubatch & ubatch) {
+        anchor_pos_end = 0;
+        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+            anchor_pos_end = std::max(anchor_pos_end, ubatch.pos[i] + 1);
+        }
+        anchor_pos_end += pos_offset;   // the taps publish target positions
+        const auto & ends = shadow_model->route_chunk_ends;
+        anchor_wait_after_chunk.assign(chunk_rel.active ? ends.size() : 0, {});
+        for (uint32_t j = 0; j < shadow_model->n_anchor; ++j) {
+            const int32_t first = shadow_model->anchor_first_visit((int) j);
+            bool staged = false;
+            for (size_t c = 0; c < anchor_wait_after_chunk.size() && !staged; ++c) {
+                if (ends[c] == first) {
+                    anchor_wait_after_chunk[c].push_back((int32_t) j);
+                    staged = true;
+                }
+            }
+            if (!staged && !anchor_src->wait_anchor((int32_t) j, anchor_pos_end, backend_ptrs[0])) {
+                LLAMA_LOG_ERROR("%s: anchor %u for positions < %d did not arrive\n", __func__, j, (int) anchor_pos_end);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // called on the eval thread once chunk c is queued (async) or released (blocking): the next segment reads these
+    bool wait_stage_anchors(size_t c) {
+        if (c >= anchor_wait_after_chunk.size()) {
+            return true;
+        }
+        for (int32_t j : anchor_wait_after_chunk[c]) {
+            if (!anchor_src->wait_anchor(j, anchor_pos_end, backend_ptrs[0])) {
+                LLAMA_LOG_ERROR("%s: anchor %d for positions < %d did not arrive\n", __func__, j, (int) anchor_pos_end);
+                return false;
+            }
+        }
+        return true;
+    }
+
     impl(const std::string & gguf_path, const llama_shadow_params & p) : params(p) {
         llama_model_params mparams = llama_model_default_params();
         mparams.n_gpu_layers = params.n_gpu_layers;
@@ -83,9 +142,13 @@ struct llama_shadow::impl {
         }
         shadow_model = static_cast<const llama_model_inkling2_shadow *>(model_raw);
 
-        if (params.lean_graph) {
+        if (params.lean_graph || params.fused_graph) {
             precast_small_f16();
         }
+        if (params.fused_graph) {
+            build_fused_weights();
+        }
+        static_cast<llama_model_inkling2_shadow *>(model_raw)->route_chunk_topk = params.topk_readback && params.topk_logits;
 
         if (!params.chunk_ends.empty() && !set_route_chunk_ends(params.chunk_ends)) {
             llama_model_free(model_raw);
@@ -129,7 +192,7 @@ struct llama_shadow::impl {
             if (params.n_gpu_layers <= 0) {
                 break;
             }
-            ggml_backend_t backend = ggml_backend_dev_init(dev.dev, nullptr);
+            ggml_backend_t backend = ggml_backend_dev_init(dev.dev, params.backend_params.empty() ? nullptr : params.backend_params.c_str());
             if (backend == nullptr) {
                 throw std::runtime_error(std::string("llama_shadow: failed to init backend ") + ggml_backend_dev_name(dev.dev));
             }
@@ -163,8 +226,11 @@ struct llama_shadow::impl {
             backend_buft.push_back(buft);
         }
 
-        const ggml_type auto_kv_type =
-            (model_raw->tok_embd && model_raw->tok_embd->type == GGML_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        // auto: F32 KV for an F32 shadow, else F16 (F16 weights, or a quantized GGUF such as llama-quantize Q8_0); the
+        // embedding and the experts are checked, as an experts-only Q8_0 GGUF keeps its embedding F16 or F32
+        const bool all_f32 = (!model_raw->tok_embd || model_raw->tok_embd->type == GGML_TYPE_F32) &&
+                             weight_type_of(model_raw) == GGML_TYPE_F32;
+        const ggml_type auto_kv_type = all_f32 ? GGML_TYPE_F32 : GGML_TYPE_F16;
         kv_type_k = params.type_k == GGML_TYPE_COUNT ? auto_kv_type : params.type_k;
         kv_type_v = params.type_v == GGML_TYPE_COUNT ? auto_kv_type : params.type_v;
 
@@ -179,6 +245,25 @@ struct llama_shadow::impl {
         memory.reset(model_raw->create_memory(mem_params, cparams));
         if (!memory) {
             throw std::runtime_error("llama_shadow: failed to create KV cache memory");
+        }
+
+        // Line A: the anchor store must exist before the graph is reserved (the graph reads it)
+        if (shadow_model->reads_anchors()) {
+            auto * sm = static_cast<llama_model_inkling2_shadow *>(model_raw);
+            n_anchor_rows = std::max(params.anchor_rows, n_ctx);
+            ggml_init_params ip = { ggml_tensor_overhead() * (sm->n_anchor + 1), nullptr, /*no_alloc =*/ true };
+            anchor_ctx.reset(ggml_init(ip));
+            sm->anchor_store.clear();
+            for (uint32_t j = 0; j < sm->n_anchor; ++j) {
+                ggml_tensor * t = ggml_new_tensor_2d(anchor_ctx.get(), GGML_TYPE_F32, sm->anchor_dim, n_anchor_rows);
+                ggml_format_name(t, "anchor_store-%u", j);
+                sm->anchor_store.push_back(t);
+            }
+            anchor_buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(anchor_ctx.get(), backend_buft[0]));
+            if (!anchor_buf) {
+                throw std::runtime_error("llama_shadow: failed to allocate the anchor store");
+            }
+            ggml_backend_buffer_clear(anchor_buf.get(), 0);
         }
 
         // Allocate pinned host staging buffer for compact single-token [V * k] IDs + scores transfer
@@ -335,8 +420,15 @@ struct llama_shadow::impl {
         if (!dev || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
             return false;
         }
+        using event_new_t = ggml_backend_event_t (*)(ggml_backend_dev_t);
+        event_new_t new_blocking = nullptr;
+        if (params.blocking_events) {
+            ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
+            new_blocking = reg ? (event_new_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cuda_event_new_blocking") : nullptr;
+            LLAMA_LOG_INFO("llama_shadow: chunk events: %s\n", new_blocking ? "blocking sync" : "default (no blocking-sync event on this backend)");
+        }
         for (size_t c = 0; c < done.size(); ++c) {
-            ggml_backend_event_t ev = ggml_backend_event_new(dev);
+            ggml_backend_event_t ev = new_blocking ? new_blocking(dev) : ggml_backend_event_new(dev);
             if (!ev) {
                 return false;
             }
@@ -421,6 +513,147 @@ struct llama_shadow::impl {
             precast_ctxs.push_back(std::move(ctx));
             precast_bufs.push_back(std::move(buf));
         }
+    }
+
+    // Fused graph weights (params.fused_graph): stacked copies made once on the weights' buffer type. Q/K/V projections
+    // become one [W, W, 3] tensor per physical layer; each loop layer's four message gates one [2W, R, 4] down projection
+    // and one [R, 2W, 4] forget/gain projection whose forget rows are negated (tanh is odd, so the graph gets -tanh(F)
+    // directly); the loop layers' message queries one F32 [W, 4 * depth] tensor. Constant I32 id columns select the
+    // gates for MUL_MAT_ID. Any unsupported weight type leaves the model unfused (with a warning).
+    void build_fused_weights() {
+        auto * m = static_cast<llama_model_inkling2_shadow *>(model_raw);
+        const int64_t W = m->hparams.n_embd;
+        const int64_t R = m->gate_rank;
+        const int     depth = (int) (m->core_end - m->core_start);
+        const int     NC = llama_model_inkling2::LOOP_CTRL_COUNT;
+        auto plain = [](const ggml_tensor * t) {
+            return t && t->buffer && (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_Q8_0) &&
+                   ggml_is_contiguous(t);
+        };
+        const ggml_tensor * wq0 = m->layers[0].wq;
+        bool ok = plain(wq0) && (int) m->loop_layers.size() == depth;
+        for (int il = 0; ok && il < m->n_layer_phys(); ++il) {
+            const auto & l = m->layers[il];
+            ok = plain(l.wq) && plain(l.wk) && plain(l.wv) && l.wq->type == wq0->type && l.wk->type == wq0->type &&
+                 l.wv->type == wq0->type && l.wq->buffer == wq0->buffer && l.wk->buffer == wq0->buffer && l.wv->buffer == wq0->buffer;
+        }
+        for (int li = 0; ok && li < depth; ++li) {
+            const auto & ll = m->loop_layers[li];
+            for (int c = 0; ok && c < NC; ++c) {
+                // every loop layer's gates share layer 0's types (the stacks are allocated with them), and the message
+                // queries are F16 / F32 (they are converted, not copied)
+                ok = plain(ll.ctrl_down[c]) && plain(ll.ctrl_gain[c]) && plain(ll.ctrl_forget[c]) &&
+                     ll.ctrl_down[c]->type == m->loop_layers[0].ctrl_down[0]->type &&
+                     ll.ctrl_gain[c]->type == m->loop_layers[0].ctrl_forget[0]->type &&
+                     ll.ctrl_forget[c]->type == m->loop_layers[0].ctrl_forget[0]->type &&
+                     ll.msg_query && ll.msg_query->buffer && ggml_is_contiguous(ll.msg_query) &&
+                     (ll.msg_query->type == GGML_TYPE_F16 || ll.msg_query->type == GGML_TYPE_F32);
+            }
+        }
+        if (!ok) {
+            LLAMA_LOG_WARN("llama_shadow: fused graph needs contiguous F16/F32/Q8_0 projection and gate weights; using the unfused graph\n");
+            return;
+        }
+        const ggml_type tdown = m->loop_layers[0].ctrl_down[0]->type;
+        const ggml_type tfg   = m->loop_layers[0].ctrl_forget[0]->type;
+        const int64_t   n_ids = m->hparams.n_ctx_train;
+
+        const size_t n_tensors = (size_t) m->n_layer_phys() + 2 * (size_t) depth + 3;
+        ggml_init_params ip = { ggml_tensor_overhead() * n_tensors, nullptr, /*no_alloc =*/ true };
+        ggml_context_ptr ctx(ggml_init(ip));
+        llama_model_inkling2_shadow::fused_tensors f;
+        for (int il = 0; il < m->n_layer_phys(); ++il) {
+            f.wqkv.push_back(ggml_new_tensor_3d(ctx.get(), wq0->type, W, W, 3));
+            ggml_format_name(f.wqkv.back(), "blk.%d.attn_qkv_stack", il);
+        }
+        for (int li = 0; li < depth; ++li) {
+            f.gate_down.push_back(ggml_new_tensor_3d(ctx.get(), tdown, 2 * W, R, NC));
+            ggml_format_name(f.gate_down.back(), "blk.%d.loop_gate_down_stack", (int) m->core_start + li);
+            f.gate_fg.push_back(ggml_new_tensor_3d(ctx.get(), tfg, R, 2 * W, NC));
+            ggml_format_name(f.gate_fg.back(), "blk.%d.loop_gate_fg_stack", (int) m->core_start + li);
+        }
+        f.msg_query = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, W, (int64_t) NC * depth);
+        ggml_set_name(f.msg_query, "loop_msg_query_stack");
+        f.ids_qkv = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 3, n_ids);
+        ggml_set_name(f.ids_qkv, "loop_gate_ids_qkv");
+        f.ids_ffn = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, 1, n_ids);
+        ggml_set_name(f.ids_ffn, "loop_gate_ids_ffn");
+        f.n_ids = n_ids;
+
+        ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_buffer_get_type(wq0->buffer)));
+        if (!buf) {
+            LLAMA_LOG_WARN("llama_shadow: could not allocate the fused graph weights; using the unfused graph\n");
+            return;
+        }
+        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        std::vector<uint8_t> bytes;
+        auto put = [&](ggml_tensor * dst, size_t off, const ggml_tensor * src, bool negate) {
+            GGML_ASSERT(src->type == dst->type && off + ggml_nbytes(src) <= ggml_nbytes(dst));
+            const size_t n = ggml_nbytes(src);
+            bytes.resize(n);
+            ggml_backend_tensor_get(src, bytes.data(), 0, n);
+            if (negate) {   // exact sign flip
+                if (src->type == GGML_TYPE_F16) {
+                    auto * h = reinterpret_cast<uint16_t *>(bytes.data());
+                    for (size_t i = 0; i < n / 2; ++i) h[i] ^= 0x8000u;
+                } else if (src->type == GGML_TYPE_Q8_0) {   // each block is (F16 scale, 32 x int8): flip the scale's sign
+                    const size_t bs = ggml_type_size(GGML_TYPE_Q8_0);
+                    for (size_t b = 0; b + bs <= n; b += bs) {
+                        bytes[b + 1] ^= 0x80u;   // the little-endian F16 scale's sign bit
+                    }
+                } else {
+                    auto * x = reinterpret_cast<float *>(bytes.data());
+                    for (size_t i = 0; i < n / 4; ++i) x[i] = -x[i];
+                }
+            }
+            ggml_backend_tensor_set(dst, bytes.data(), off, n);
+        };
+        for (int il = 0; il < m->n_layer_phys(); ++il) {
+            const auto & l = m->layers[il];
+            const size_t s = ggml_nbytes(l.wq);
+            put(f.wqkv[il], 0, l.wq, false);
+            put(f.wqkv[il], s, l.wk, false);
+            put(f.wqkv[il], 2 * s, l.wv, false);
+        }
+        std::vector<float> q((size_t) W * NC * depth);
+        for (int li = 0; li < depth; ++li) {
+            const auto & ll = m->loop_layers[li];
+            size_t off_d = 0, off_fg = 0;
+            for (int c = 0; c < NC; ++c) {
+                put(f.gate_down[li], off_d, ll.ctrl_down[c], false);
+                off_d += ggml_nbytes(ll.ctrl_down[c]);
+                put(f.gate_fg[li], off_fg, ll.ctrl_forget[c], true);   // output rows [0, W): -forget
+                off_fg += ggml_nbytes(ll.ctrl_forget[c]);
+                put(f.gate_fg[li], off_fg, ll.ctrl_gain[c], false);    // output rows [W, 2W): gain
+                off_fg += ggml_nbytes(ll.ctrl_gain[c]);
+            }
+            const ggml_tensor * mq = ll.msg_query;   // [W, 4]
+            const size_t n = (size_t) W * NC;
+            if (mq->type == GGML_TYPE_F32) {
+                ggml_backend_tensor_get(mq, q.data() + (size_t) li * n, 0, n * sizeof(float));
+            } else {
+                std::vector<ggml_fp16_t> h(n);
+                ggml_backend_tensor_get(mq, h.data(), 0, n * sizeof(ggml_fp16_t));
+                ggml_fp16_to_fp32_row(h.data(), q.data() + (size_t) li * n, (int64_t) n);
+            }
+        }
+        ggml_backend_tensor_set(f.msg_query, q.data(), 0, q.size() * sizeof(float));
+        std::vector<int32_t> ids((size_t) 3 * n_ids);
+        for (int64_t t = 0; t < n_ids; ++t) {
+            ids[3 * t + 0] = llama_model_inkling2::LOOP_CTRL_Q;
+            ids[3 * t + 1] = llama_model_inkling2::LOOP_CTRL_K;
+            ids[3 * t + 2] = llama_model_inkling2::LOOP_CTRL_V;
+        }
+        ggml_backend_tensor_set(f.ids_qkv, ids.data(), 0, ids.size() * sizeof(int32_t));
+        ids.assign((size_t) n_ids, llama_model_inkling2::LOOP_CTRL_FFN);
+        ggml_backend_tensor_set(f.ids_ffn, ids.data(), 0, ids.size() * sizeof(int32_t));
+
+        m->fused = f;
+        precast_ctxs.push_back(std::move(ctx));
+        precast_bufs.push_back(std::move(buf));
+        LLAMA_LOG_INFO("llama_shadow: fused graph weights: %d stacked q/k/v, %d stacked gate pairs, %lld message queries\n",
+                m->n_layer_phys(), depth, (long long) (NC * depth));
     }
 
     bool set_route_chunk_ends(std::vector<int32_t> ends) {
@@ -509,7 +742,9 @@ struct llama_shadow::impl {
         const size_t b = (size_t) v0 * k, n = (size_t) (v1 - v0) * k;
         std::memcpy(out.ids.data()    + b, chunk_stage_ids    + b, n * sizeof(int32_t));
         std::memcpy(out.scores.data() + b, chunk_stage_scores + b, n * sizeof(float));
-        if (params.topk_logits) {
+        if (params.topk_logits && shadow_model->route_chunk_topk) {
+            std::memcpy(out.topk_logits.data() + b, chunk_stage_logits + b, n * sizeof(float));
+        } else if (params.topk_logits) {
             for (size_t i = 0; i < n; ++i) {
                 const int32_t e = out.ids[b + i];
                 const size_t  r = (b + i) / k;   // visit
@@ -540,7 +775,9 @@ struct llama_shadow::impl {
                 ggml_backend_t be = self->chunk_backend;
                 ggml_backend_tensor_get_async(be, self->gf_res->get_route_chunk_ids()[c],    self->chunk_stage_ids    + (size_t) v0 * k, 0, (size_t) nv * k * sizeof(int32_t));
                 ggml_backend_tensor_get_async(be, self->gf_res->get_route_chunk_scores()[c], self->chunk_stage_scores + (size_t) v0 * k, 0, (size_t) nv * k * sizeof(float));
-                if (self->params.topk_logits) {
+                if (self->params.topk_logits && self->shadow_model->route_chunk_topk) {
+                    ggml_backend_tensor_get_async(be, self->gf_res->get_route_chunk_topk()[c], self->chunk_stage_logits + (size_t) v0 * k, 0, (size_t) nv * k * sizeof(float));
+                } else if (self->params.topk_logits) {
                     ggml_backend_tensor_get_async(be, self->gf_res->get_route_chunk_logits()[c], self->chunk_stage_logits + (size_t) v0 * ne, 0, (size_t) nv * ne * sizeof(float));
                 }
                 ggml_backend_event_record(self->chunk_events[c], be);
@@ -549,11 +786,14 @@ struct llama_shadow::impl {
                     self->rel_recorded = c + 1;
                 }
                 self->rel_cv.notify_all();
-                return true;
+                // the releaser hands chunk c over meanwhile; a failed anchor stops the step (the eval then fails)
+                return self->wait_stage_anchors(c);
             }
             ggml_backend_tensor_get(self->gf_res->get_route_chunk_ids()[c],    out.ids.data()    + (size_t) v0 * k, 0, (size_t) nv * k * sizeof(int32_t));
             ggml_backend_tensor_get(self->gf_res->get_route_chunk_scores()[c], out.scores.data() + (size_t) v0 * k, 0, (size_t) nv * k * sizeof(float));
-            if (self->params.topk_logits) {
+            if (self->params.topk_logits && self->shadow_model->route_chunk_topk) {
+                ggml_backend_tensor_get(self->gf_res->get_route_chunk_topk()[c], out.topk_logits.data() + (size_t) v0 * k, 0, (size_t) nv * k * sizeof(float));
+            } else if (self->params.topk_logits) {
                 cr.lgt.resize((size_t) nv * ne);
                 ggml_backend_tensor_get(self->gf_res->get_route_chunk_logits()[c], cr.lgt.data(), 0, cr.lgt.size() * sizeof(float));
                 for (int32_t r = 0; r < nv; ++r) {
@@ -564,6 +804,9 @@ struct llama_shadow::impl {
                 }
             }
             (*cr.cb)(out, v0, v1);
+            if (!self->wait_stage_anchors(c)) {
+                return false;
+            }
         }
         return user ? self->cparams.cb_eval(t, false, self->cparams.cb_eval_user_data) : true;
     }
@@ -706,6 +949,12 @@ struct llama_shadow::impl {
                 ggml_backend_sched_set_eval_callback_nosync(sched.get(), false);
             }
 
+            // Line A: anchors whose first reader starts a chunk are waited for inside the chunk callback, right after
+            // the chunk before it is queued (staged release); every other anchor before the step starts
+            if (shadow_model->reads_anchors() && anchor_src != nullptr && !prepare_anchor_waits(ubatch)) {
+                return false;
+            }
+
             const int64_t t_compute = ggml_time_us();
             prof.prep_us += t_compute - (tok_off == 0 ? t_start : t_read_end);
             ggml_status status = GGML_STATUS_SUCCESS;
@@ -808,6 +1057,72 @@ struct llama_shadow::impl {
         }
         gf_active = false;
     }
+
+    // LLAMA_SHADOW_SLIDE (0018): positions passed to eval are shadow positions; the anchor store keeps target rows, so
+    // the graph reads row (position + offset) and the anchor waits are for target positions. Call with the KV cleared.
+    bool set_pos_offset(llama_pos off) {
+        if (off < 0 || (uint32_t) off + cparams.n_ctx > n_anchor_rows) {
+            LLAMA_LOG_ERROR("%s: offset %d + context %u exceeds the anchor store's %u rows\n", __func__, (int) off,
+                    cparams.n_ctx, n_anchor_rows);
+            return false;
+        }
+        pos_offset = off;
+        if (shadow_model) {
+            shadow_model->anchor_row_offset = (int32_t) off;
+        }
+        gf_active = false;   // the store view's offset is part of the graph
+        return true;
+    }
+
+    ggml_tensor * store(int32_t j) const {
+        if (!shadow_model->reads_anchors() || j < 0 || j >= (int32_t) shadow_model->anchor_store.size()) {
+            return nullptr;
+        }
+        return shadow_model->anchor_store[j];
+    }
+
+    bool rows_ok(int32_t j, llama_pos pos0, int32_t n) const {
+        return store(j) != nullptr && n > 0 && pos0 >= 0 && (uint32_t) pos0 + (uint32_t) n <= n_anchor_rows;
+    }
+
+    // z = ((x - mean) / std) @ basis, as inkling/shadow/data.py Projection and record_trace.py --anchors proj
+    ggml_tensor * build_projection(ggml_context * ctx, ggml_tensor * x, int32_t j) const {
+        const auto & a = shadow_model->anchors.at(j);
+        GGML_ASSERT(a.basis_t && x->ne[0] == a.mean->ne[0]);
+        ggml_tensor * xn = ggml_div(ctx, ggml_sub(ctx, x, a.mean), a.std);
+        ggml_tensor * z  = ggml_mul_mat(ctx, a.basis_t, xn);
+        ggml_prec_set_acc(z, GGML_PREC_F32);
+        return z;
+    }
+
+    bool project_host(int32_t j, llama_pos pos0, int32_t n, const float * x) {
+        if (!rows_ok(j, pos0, n) || shadow_model->anchor_width == 0 || x == nullptr) {
+            return false;
+        }
+        ggml_backend_t backend = backend_ptrs[0];
+        ggml_init_params ip = { ggml_tensor_overhead() * 16 + ggml_graph_overhead(), nullptr, /*no_alloc =*/ true };
+        ggml_context_ptr ctx(ggml_init(ip));
+        ggml_tensor * xt   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, shadow_model->anchor_width, n);
+        ggml_tensor * rows = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n);
+        ggml_set_input(xt);
+        ggml_set_input(rows);
+        ggml_tensor * outp = ggml_set_rows(ctx.get(), store(j), build_projection(ctx.get(), xt, j), rows);
+        ggml_cgraph * gf = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(gf, outp);
+        ggml_gallocr_t ga = ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend));
+        bool ok = ggml_gallocr_alloc_graph(ga, gf);
+        if (ok) {
+            std::vector<int32_t> r(n);
+            for (int32_t i = 0; i < n; ++i) {
+                r[i] = pos0 + i;
+            }
+            ggml_backend_tensor_set(xt, x, 0, (size_t) n * shadow_model->anchor_width * sizeof(float));
+            ggml_backend_tensor_set(rows, r.data(), 0, r.size() * sizeof(int32_t));
+            ok = ggml_backend_graph_compute(backend, gf) == GGML_STATUS_SUCCESS;
+        }
+        ggml_gallocr_free(ga);
+        return ok;
+    }
 };
 
 llama_shadow::llama_shadow(std::unique_ptr<impl> p) : pimpl(std::move(p)) {}
@@ -844,11 +1159,55 @@ std::vector<int32_t> llama_shadow::chunk_ends_from_spec(const std::string & s) c
         ends.push_back(nv);
         return ends;
     }
+    if (s == "coarse") {
+        // the fewest chunks that still start every anchored pass right after its anchors: anchored shadow 6,18,30,48
+        // (pass 3 released with the coda); token-only 6,42,48 (prelude, the three loop passes, coda)
+        if (reads_anchors()) {
+            for (int32_t j = 0; j < n_anchor(); ++j) {
+                const int32_t f = anchor_first_visit(j);
+                if (std::find(ends.begin(), ends.end(), f) == ends.end()) {
+                    ends.push_back(f);
+                }
+            }
+        } else {
+            ends.push_back((int32_t) core_start());
+            ends.push_back((int32_t) core_start() + (int32_t) (pimpl->shadow_model->n_passes * (core_end() - core_start())));
+        }
+        std::sort(ends.begin(), ends.end());
+        ends.push_back(nv);
+        return ends;
+    }
+    if (s == "early" || s.rfind("early:", 0) == 0) {
+        // engine_ideas IDEAS.md idea 1: the pass ends plus one early split N visits (default 3) after each pass start, so
+        // the first visits after an anchor release without waiting for the whole pass: anchored UA-288 6,9,18,21,30,33,42,48
+        int32_t off = 3;
+        if (s.size() > 6) {
+            char * endp = nullptr;
+            off = (int32_t) std::strtol(s.c_str() + 6, &endp, 10);
+            if (*endp != '\0' || off < 1) {
+                throw std::runtime_error("bad chunk spec '" + s + "': expected early or early:N with N >= 1");
+            }
+        }
+        ends = chunk_ends_from_spec("pass");
+        const auto & phys = schedule_phys();
+        std::vector<int32_t> extra;
+        for (int32_t v = 1; v < nv; ++v) {
+            if (phys[v] == core_start() && phys[v - 1] != core_start()) {   // a pass starts at v
+                const auto next = std::upper_bound(ends.begin(), ends.end(), v);
+                if (next != ends.end() && v + off < *next) {
+                    extra.push_back(v + off);
+                }
+            }
+        }
+        ends.insert(ends.end(), extra.begin(), extra.end());
+        std::sort(ends.begin(), ends.end());
+        return ends;
+    }
     auto to_int = [&](const std::string & x) {
         char * endp = nullptr;
         const long n = std::strtol(x.c_str(), &endp, 10);
         if (x.empty() || *endp != '\0') {
-            throw std::runtime_error("bad chunk spec '" + s + "': expected off, pass, a chunk count or a list of chunk ends");
+            throw std::runtime_error("bad chunk spec '" + s + "': expected off, pass, coarse, early[:N], a chunk count or a list of chunk ends");
         }
         return (int32_t) n;
     };
@@ -881,6 +1240,8 @@ uint32_t llama_shadow::core_end()   const { return pimpl->shadow_model->core_end
 const std::vector<int32_t> & llama_shadow::route_chunk_ends() const { return pimpl->shadow_model->route_chunk_ends; }
 
 void llama_shadow::clear_kv() { pimpl->clear_kv(); }
+bool llama_shadow::set_pos_offset(llama_pos off) { return pimpl->set_pos_offset(off); }
+llama_pos llama_shadow::pos_offset() const { return pimpl->pos_offset; }
 
 int32_t  llama_shadow::n_visits()      const { return pimpl->shadow_model->n_visits(); }
 int32_t  llama_shadow::n_expert()      const { return (int32_t) pimpl->model_raw->hparams.n_expert; }
@@ -898,10 +1259,52 @@ const std::string           & llama_shadow::checkpoint_sha256()    const { retur
 size_t llama_shadow::vram_weights_bytes() const { return pimpl->vram_weights; }
 size_t llama_shadow::vram_kv_bytes()      const { return pimpl->vram_kv; }
 size_t llama_shadow::vram_compute_bytes() const { return pimpl->vram_compute; }
-ggml_type llama_shadow::weight_type()     const { return pimpl->model_raw->tok_embd ? pimpl->model_raw->tok_embd->type : GGML_TYPE_F32; }
+// the logged weight type: the experts' (most of the bytes; an experts-only Q8_0 GGUF reports q8_0), else the embedding's
+ggml_type llama_shadow::weight_type()     const { return weight_type_of(pimpl->model_raw); }
 ggml_type llama_shadow::kv_type_k()       const { return pimpl->kv_type_k; }
 ggml_type llama_shadow::kv_type_v()       const { return pimpl->kv_type_v; }
 bool      llama_shadow::uses_pinned_staging() const { return pimpl->staging_pinned; }
+
+const std::string & llama_shadow::line()          const { return pimpl->shadow_model->line; }
+const std::string & llama_shadow::stage()         const { return pimpl->shadow_model->stage; }
+const std::string & llama_shadow::anchor_inject() const { return pimpl->shadow_model->anchor_inject; }
+bool     llama_shadow::anchor_zeros()  const { return pimpl->shadow_model->anchor_zeros; }
+bool     llama_shadow::reads_anchors() const { return pimpl->shadow_model->reads_anchors(); }
+int32_t  llama_shadow::n_anchor()      const { return (int32_t) pimpl->shadow_model->n_anchor; }
+int32_t  llama_shadow::anchor_dim()    const { return (int32_t) pimpl->shadow_model->anchor_dim; }
+int32_t  llama_shadow::anchor_width()  const { return (int32_t) pimpl->shadow_model->anchor_width; }
+uint32_t llama_shadow::anchor_rows()   const { return pimpl->n_anchor_rows; }
+int32_t  llama_shadow::anchor_tap_visit(int32_t j)   const { return pimpl->shadow_model->anchor_tap_visit(j); }
+int32_t  llama_shadow::anchor_first_visit(int32_t j) const { return pimpl->shadow_model->anchor_first_visit(j); }
+ggml_tensor * llama_shadow::anchor_store(int32_t j) const { return pimpl->store(j); }
+ggml_backend_t llama_shadow::compute_backend() const { return pimpl->backend_ptrs[0]; }
+void llama_shadow::set_anchor_source(llama_shadow_anchor_source * source) { pimpl->anchor_src = source; }
+
+ggml_tensor * llama_shadow::build_anchor_projection(ggml_context * ctx, ggml_tensor * x, int32_t j) const {
+    return pimpl->build_projection(ctx, x, j);
+}
+
+bool llama_shadow::set_anchors(int32_t j, llama_pos pos0, int32_t n, const float * z) {
+    if (!pimpl->rows_ok(j, pos0, n) || z == nullptr) {
+        return false;
+    }
+    ggml_tensor * t = pimpl->store(j);
+    ggml_backend_tensor_set(t, z, (size_t) pos0 * t->nb[1], (size_t) n * t->nb[1]);
+    return true;
+}
+
+bool llama_shadow::get_anchors(int32_t j, llama_pos pos0, int32_t n, float * z) const {
+    if (!pimpl->rows_ok(j, pos0, n) || z == nullptr) {
+        return false;
+    }
+    const ggml_tensor * t = pimpl->store(j);
+    ggml_backend_tensor_get(t, z, (size_t) pos0 * t->nb[1], (size_t) n * t->nb[1]);
+    return true;
+}
+
+bool llama_shadow::project_anchors(int32_t j, llama_pos pos0, int32_t n, const float * x) {
+    return pimpl->project_host(j, pos0, n, x);
+}
 
 //
 // llama_shadow_calib

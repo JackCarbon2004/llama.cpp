@@ -2588,6 +2588,7 @@ struct llama_model_inkling2_shadow : public llama_model_base {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     void post_arch_tensors(llama_model_loader & ml) override;
+    void load_anchor_tensors(llama_model_loader & ml);
     uint32_t graph_nodes_per_tensor() const override { return 48; }
 
     int n_layer_phys() const { return n_phys; }
@@ -2603,6 +2604,32 @@ struct llama_model_inkling2_shadow : public llama_model_base {
     uint32_t gate_rank      = 0;
     uint32_t anchor_dim     = 0;
     bool     anchor_zeros   = false;
+
+    // line A (re-anchored): anchors indexed as Architecture.anchor_names (0 = P, 2n-1 = A_n, 2n = B_n); the stage
+    // injects the first n_anchor of them (P: 1, P1: 3, P12: 5)
+    struct anchor_tensors {
+        ggml_tensor * w       = nullptr; // [anchor_dim, n_embd] injection adapter (nn.Linear(anchor_dim, width))
+        ggml_tensor * b       = nullptr; // [n_embd]
+        ggml_tensor * mean    = nullptr; // [anchor_width] projection: z = ((x - mean) / std) @ basis
+        ggml_tensor * std     = nullptr; // [anchor_width]
+        ggml_tensor * basis_t = nullptr; // [anchor_width, anchor_dim] (ggml ne; NumPy [anchor_dim, anchor_width])
+    };
+    std::string                 anchor_inject;    // "add" or "substitute"
+    uint32_t                    n_anchor     = 0; // injected anchors
+    uint32_t                    anchor_width = 0; // target width of a raw anchor (0: the GGUF has no projection)
+    std::vector<anchor_tensors> anchors;
+    // projected anchors [anchor_dim, n_rows] per injected anchor, row = position; allocated by llama_shadow
+    std::vector<ggml_tensor *>  anchor_store;
+    // LLAMA_SHADOW_SLIDE (0018): the shadow runs at positions = target positions - this offset; the store keeps target
+    // rows, so the graph reads row (shadow position + offset). Set by llama_shadow::set_pos_offset (graph rebuilt).
+    mutable int32_t             anchor_row_offset = 0;
+
+    bool reads_anchors() const { return line == "A" && !anchor_zeros && n_anchor > 0; }
+    // the target visit (= shadow visit ordinal) whose layer output is anchor j: P after the prelude, A_n at the
+    // centre and B_n at the end of loop pass n
+    int  anchor_tap_visit(int j) const;
+    // the first shadow visit whose input depends on anchor j: P enters pass 1, A_n and B_n enter pass n + 1
+    int  anchor_first_visit(int j) const;
 
     std::string line;
     std::string stage;
@@ -2620,10 +2647,26 @@ struct llama_model_inkling2_shadow : public llama_model_base {
     // increasing, last = n_visits. Each chunk's logits, IDs, softmax and top-k scores are built and expanded right
     // after its visits, so a scheduler eval callback can read them before later visits run. Empty: one chunk.
     std::vector<int32_t> route_chunk_ends;
+    // set by llama_shadow (llama_shadow_params::topk_readback): each chunk also outputs its top-k router logits
+    // [k, nv, T], so a chunk's readback is 8 logits per visit instead of the full [E, nv] logits
+    bool route_chunk_topk = false;
 
     // F32 copies of small F16 weights (norms, residual queries, expert biases) made once by llama_shadow
     // (llama_shadow_params::lean_graph), so the graph does not cast them on every eval. Empty: cast in the graph.
     std::unordered_map<const ggml_tensor *, ggml_tensor *> f32_weights;
+
+    // Fused graph (llama_shadow_params::fused_graph, LLAMA_SHADOW_FUSED=1): stacked copies of small weights made once by
+    // llama_shadow, so a visit issues fewer, larger kernels. Null/empty: the unfused graph.
+    struct fused_tensors {
+        std::vector<ggml_tensor *> wqkv;     // per physical layer: [n_embd, n_embd, 3] = wq, wk, wv (one MUL_MAT_ID)
+        std::vector<ggml_tensor *> gate_down; // per loop layer: [2 n_embd, rank, 4] = ctrl_down[Q, K, V, FFN]
+        std::vector<ggml_tensor *> gate_fg;   // per loop layer: [rank, 2 n_embd, 4] = (-ctrl_forget[c]; ctrl_gain[c])
+        ggml_tensor * msg_query = nullptr;    // F32 [n_embd, 4 * loop depth]: every loop layer's message queries
+        ggml_tensor * ids_qkv   = nullptr;    // I32 [3, n_ids]: 0, 1, 2 in every column
+        ggml_tensor * ids_ffn   = nullptr;    // I32 [1, n_ids]: 3
+        int64_t       n_ids     = 0;          // columns (tokens per ubatch) the id tensors cover
+        bool enabled() const { return msg_query != nullptr; }
+    } fused;
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);

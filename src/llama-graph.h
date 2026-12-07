@@ -99,6 +99,7 @@ struct llama_cross {
 };
 
 struct llm_graph_params;
+struct llama_anchor_taps;
 
 //
 // llm_graph_input
@@ -888,6 +889,9 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    // line-A live shadow: the target graph writes the shadow's anchors at these taps (llama-anchor-taps.h)
+    const llama_anchor_taps * anchor_taps = nullptr;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
@@ -957,6 +961,7 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
+            anchor_taps   == other.anchor_taps   &&
             layer_inp_dev == other.layer_inp_dev &&
             layer_inp_src == other.layer_inp_src &&
             h_nextn_dev   == other.h_nextn_dev   &&
@@ -996,6 +1001,7 @@ public:
     const std::vector<ggml_tensor *> & get_route_chunk_logits() const { return t_route_chunk_logits; }
     const std::vector<ggml_tensor *> & get_route_chunk_ids()    const { return t_route_chunk_ids; }
     const std::vector<ggml_tensor *> & get_route_chunk_scores() const { return t_route_chunk_scores; }
+    const std::vector<ggml_tensor *> & get_route_chunk_topk()   const { return t_route_chunk_topk; }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
 
@@ -1046,6 +1052,9 @@ public:
     std::vector<ggml_tensor *> t_route_chunk_logits; // per chunk: [n_expert, n_chunk_visits, n_tokens]
     std::vector<ggml_tensor *> t_route_chunk_ids;    // per chunk: [n_expert_used, n_chunk_visits, n_tokens]
     std::vector<ggml_tensor *> t_route_chunk_scores; // per chunk: [n_expert_used, n_chunk_visits, n_tokens]
+    std::vector<ggml_tensor *> t_route_chunk_topk;   // per chunk, with route_chunk_topk: top-k router logits, same shape
+
+    std::vector<ggml_tensor *> t_anchor_taps;        // per shadow anchor j: the target graph's write of it (or null)
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1159,6 +1168,8 @@ struct llm_graph_context {
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
+
+    const llama_anchor_taps * anchor_taps;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
 

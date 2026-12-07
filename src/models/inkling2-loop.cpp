@@ -1,5 +1,7 @@
 #include "models.h"
 
+#include "../llama-anchor-taps.h"
+
 int llama_model_inkling2_loop::layer_phys(int il) const {
     return il < n_phys ? il : core_start + (il - n_phys) % (core_end - core_start);
 }
@@ -79,9 +81,29 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     const int end   = m.core_end;
 
     auto * cur = build_inputs();
+
+    // line-A live shadow: after the visit that produces anchor j, project its output and write it into the shadow's
+    // store (expanded here, so the write runs right after that layer, before the later visits in graph order)
+    ggml_tensor * tap_pos = anchor_taps ? build_inp_pos() : nullptr;
+    int visit = 0;
+    auto tap = [&](ggml_tensor * out) {
+        if (anchor_taps) {
+            for (size_t j = 0; j < anchor_taps->visits.size(); ++j) {
+                if (anchor_taps->visits[j] == visit) {
+                    ggml_tensor * w = anchor_taps->build(ctx0, out, tap_pos, (int32_t) j);
+                    ggml_build_forward_expand(gf, w);
+                    res->t_anchor_taps.resize(anchor_taps->visits.size(), nullptr);
+                    res->t_anchor_taps[j] = w;
+                }
+            }
+        }
+        visit++;
+    };
+
     std::vector<ggml_tensor *> blocks;
     for (int il = 0; il < start; ++il) {
         cur = build_layer(il, il, cur, blocks);
+        tap(cur);
     }
 
     // every pass starts from the prelude output
@@ -101,15 +123,18 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
             const int il = pass == 0 ? ip : m.n_phys + (pass - 1)*(end - start) + (ip - start);
             if (pass == 0) {
                 cur = build_layer(il, ip, cur, blocks);
+                tap(cur);
                 continue;
             }
             const auto & loop = m.loop_layers[ip - start];
             cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop);
+            tap(cur);
         }
     }
 
     for (int il = end; il < m.n_phys; ++il) {
         cur = build_layer(il, il, cur, blocks);
+        tap(cur);
     }
     build_output(cur, blocks);
 }

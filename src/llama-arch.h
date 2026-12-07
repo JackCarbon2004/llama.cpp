@@ -308,6 +308,7 @@ enum llm_kv {
     LLM_KV_SHADOW_SCHEDULE_PHYSICAL_LAYER,
     LLM_KV_SHADOW_SCHEDULE_PASS,
     LLM_KV_SHADOW_SCHEDULE_TARGET_SLOT,
+    LLM_KV_SHADOW_ANCHOR_INJECT,
     LLM_KV_METIS_PASS_COUNT,
     LLM_KV_METIS_MEMORY_LENGTH,
     LLM_KV_METIS_ROUTE_LENGTH,
@@ -630,6 +631,9 @@ enum llm_tensor {
     LLM_TENSOR_FFN_POST_CONV,
     LLM_TENSOR_FFN_RES_QUERY,
     LLM_TENSOR_LOOP_MSG_QUERY,
+    LLM_TENSOR_SHADOW_ANCHOR,       // anchor.%d.{weight,bias}: line-A injection adapter of anchor_names[%d]
+    LLM_TENSOR_SHADOW_ANCHOR_PROJ,  // anchor.%d.projection.{mean,std}: target-width standardization
+    LLM_TENSOR_SHADOW_ANCHOR_BASIS, // anchor.%d.projection.basis_t: [target_width, anchor_dim] projection
     LLM_TENSOR_LOOP_Q_CTRL_DOWN,
     LLM_TENSOR_LOOP_Q_CTRL_GAIN,
     LLM_TENSOR_LOOP_Q_CTRL_FORGET,

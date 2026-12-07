@@ -28,6 +28,18 @@ struct llama_shadow_params {
     // token). The conversion is exact, but on CUDA the outputs are NOT bit-identical to the original graph (op fusion
     // differs), so it is off by default.
     bool      lean_graph        = false;
+    // Experimental: fewer, larger kernels per visit (implies lean_graph). Stacked q/k/v projections and q/k/v message
+    // gates (MUL_MAT_ID over 3), one message mix per pass for all loop layers, no per-visit query repeat for one token,
+    // and a router top-k the CUDA backend fuses. Same math, different summation order: not bit-identical. Off by default.
+    bool      fused_graph       = false;
+    // Engine hygiene (results/llamacpp/engine_ideas/IDEAS.md idea 2), each off by default:
+    // blocking_events: chunk events with cudaEventBlockingSync, so the releaser thread sleeps instead of spinning a core
+    // topk_readback:   with topk_logits, each chunk reads back its 8 top-k logits per visit instead of all E logits
+    bool      blocking_events   = false;
+    bool      topk_readback     = false;
+    uint32_t  anchor_rows       = 0;     // line A: positions the anchor store holds (0 = the shadow context)
+    // GPU backend init params, e.g. "stream_priority=low" (ggml-cuda); empty = default streams
+    std::string backend_params;
 
     ggml_backend_sched_eval_callback cb_eval    = nullptr;
     void *                           cb_eval_ud = nullptr;
@@ -119,6 +131,16 @@ struct llama_shadow_eval_profile {
 // out.ids / out.scores (and out.topk_logits) of token 0 are final for those visits. Runs on the evaluating thread.
 using llama_shadow_chunk_callback = std::function<void(const llama_shadow_output & out, int32_t v_begin, int32_t v_end)>;
 
+// Line A: the producer of the anchors an eval reads (the live controller's target taps). Without one, the anchor store
+// holds whatever set_anchors / project_anchors wrote (parity tests).
+struct llama_shadow_anchor_source {
+    virtual ~llama_shadow_anchor_source() = default;
+    // Make anchor j of every position < pos_end readable by work queued on `backend` from now on: wait on the host
+    // until the producer has queued its write, then queue a device-side wait (an event). Returns false if the anchor
+    // will not arrive (producer disabled, epoch changed); the eval then fails and live hints stop.
+    virtual bool wait_anchor(int32_t j, llama_pos pos_end, ggml_backend_t backend) = 0;
+};
+
 class llama_shadow {
 public:
     LLAMA_API static std::unique_ptr<llama_shadow> create(
@@ -146,6 +168,12 @@ public:
     // Clear per-visit KV cache (e.g. between sequences or on decode discontinuity).
     LLAMA_API void clear_kv();
 
+    // LLAMA_SHADOW_SLIDE (0018): eval positions become target positions minus off (the shadow's own positions stay in
+    // [0, n_ctx_train)), while anchors are read and waited for at target positions. Requires off + n_ctx <= anchor_rows;
+    // call right after clear_kv. False if out of range.
+    LLAMA_API bool      set_pos_offset(llama_pos off);
+    LLAMA_API llama_pos pos_offset() const;
+
     LLAMA_API int32_t  n_visits()      const;
     LLAMA_API int32_t  n_expert()      const;
     LLAMA_API int32_t  n_expert_used() const;
@@ -159,6 +187,7 @@ public:
     LLAMA_API bool set_route_chunk_ends(const std::vector<int32_t> & ends);
     // Chunk ends from a spec (LLAMA_SHADOW_CHUNKS): ""/"0"/"1"/"off" -> none; "pass" -> prelude, each loop pass, coda;
     // "N" (N > 1) -> N near-equal chunks; "a,b,c" -> explicit exclusive ends. Throws std::runtime_error if malformed.
+    // also "coarse": the fewest chunks that still start every anchored pass right after its anchors
     LLAMA_API std::vector<int32_t> chunk_ends_from_spec(const std::string & spec) const;
     LLAMA_API llama_shadow_eval_profile last_eval_profile() const;
 
@@ -167,6 +196,32 @@ public:
     LLAMA_API const std::vector<uint32_t> & schedule_pass()        const;
     LLAMA_API const std::string           & target_tokenizer()     const;
     LLAMA_API const std::string           & checkpoint_sha256()    const;
+
+    // Line A (re-anchored). Anchors are indexed as inkling/shadow/model.py Architecture.anchor_names: 0 = P (prelude
+    // output), 2n-1 = A_n (centre of loop pass n), 2n = B_n (end of pass n); the stage injects the first n_anchor().
+    LLAMA_API const std::string & line()          const;
+    LLAMA_API const std::string & stage()         const;
+    LLAMA_API const std::string & anchor_inject() const; // "add" or "substitute"
+    LLAMA_API bool     anchor_zeros()   const; // the anchor-free control: adapters' biases only, no anchor reads
+    LLAMA_API bool     reads_anchors()  const; // line A and not the zeros control
+    LLAMA_API int32_t  n_anchor()       const;
+    LLAMA_API int32_t  anchor_dim()     const;
+    LLAMA_API int32_t  anchor_width()   const; // raw anchor (target hidden) width the GGUF projects from; 0: none
+    LLAMA_API uint32_t anchor_rows()    const;
+    LLAMA_API int32_t  anchor_tap_visit(int32_t j)   const; // target visit whose layer output is anchor j
+    LLAMA_API int32_t  anchor_first_visit(int32_t j) const; // first shadow visit that depends on anchor j
+    // Device store of projected anchors [anchor_dim, anchor_rows] F32 (row = position) on the shadow's device
+    LLAMA_API ggml_tensor * anchor_store(int32_t j) const;
+    // z = ((x - mean) / std) @ basis for raw anchors x [anchor_width, T] F32: [anchor_dim, T] F32 (F32 accumulation).
+    // The target's taps and project_anchors build the same ops; requires anchor_width() > 0.
+    LLAMA_API ggml_tensor * build_anchor_projection(ggml_context * ctx, ggml_tensor * x, int32_t j) const;
+    // Host access to the store (parity tests, tap checks): z rows are [n][anchor_dim], x rows [n][anchor_width],
+    // positions pos0 .. pos0 + n - 1. project_anchors runs build_anchor_projection on the shadow's backend.
+    LLAMA_API bool set_anchors(int32_t j, llama_pos pos0, int32_t n, const float * z);
+    LLAMA_API bool project_anchors(int32_t j, llama_pos pos0, int32_t n, const float * x);
+    LLAMA_API bool get_anchors(int32_t j, llama_pos pos0, int32_t n, float * z) const;
+    LLAMA_API void set_anchor_source(llama_shadow_anchor_source * source);
+    LLAMA_API ggml_backend_t compute_backend() const; // the shadow's GPU backend (own stream), else its CPU backend
 
     LLAMA_API size_t vram_weights_bytes() const;
     LLAMA_API size_t vram_kv_bytes()      const;

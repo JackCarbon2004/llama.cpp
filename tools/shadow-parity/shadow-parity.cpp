@@ -13,6 +13,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -220,20 +221,162 @@ static bool capture_residuals_cb(ggml_tensor * t, bool ask, void * user_data) {
     return true;
 }
 
-// Chunked release parity (--chunks SPEC): an unchunked and a chunked shadow, both in the live configuration (compact
-// outputs + top-k logits), run the same prefill and single-token decodes. Every decode's IDs, scores and top-k logits
-// must be bit-identical, both in the final output and in each chunk as the chunk callback saw it.
-int run_chunk_parity(const std::string & model_path, const int32_t * tokens, const int32_t * pos, int32_t T,
-                     int32_t prefill_len, bool use_cpu, bool kv_f16, const std::string & spec, int32_t bench_steps,
-                     bool lean) {
+// Staged anchors (--anchor-stage DELAY_MS, line A): the store rows of every decoded position are written only when the
+// shadow waits for them (llama_shadow_anchor_source), and the last anchored stage's anchors only after DELAY_MS. The
+// decodes must still match the PyTorch reference (each anchor is read only after its wait), no anchor may be waited
+// for before the step starts, and every chunk before the delayed stage must be released before the delayed anchors
+// arrive (their hints are not held back by later passes' anchors).
+struct staged_anchor_source : public llama_shadow_anchor_source {
+    llama_shadow * sh      = nullptr;
+    const float *  z       = nullptr; // fixture anchors [T, n_names, dim]
+    int32_t        n_names = 0;
+    int32_t        last_first_visit = 0;
+    int32_t        delay_ms = 0;
+    std::chrono::steady_clock::time_point t0;
+    std::vector<std::pair<int32_t, double>> waits;   // (anchor, ms after eval start when the wait returned)
+
+    bool wait_anchor(int32_t j, llama_pos pos_end, ggml_backend_t) override {
+        if (sh->anchor_first_visit(j) == last_first_visit && delay_ms > 0) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+        }
+        const int32_t r = sh->anchor_dim();
+        const llama_pos p = pos_end - 1;
+        std::vector<float> row(z + ((size_t) p * n_names + j) * r, z + ((size_t) p * n_names + j + 1) * r);
+        const bool ok = sh->set_anchors(j, p, 1, row.data());
+        waits.emplace_back(j, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        return ok;
+    }
+};
+
+int run_anchor_stage_test(const std::string & model_path, const npy_array & anchors, const int32_t * tokens,
+                          const int32_t * pos, const int32_t * ref_topk, const float * ref_logits, int32_t T, int32_t E,
+                          int32_t prefill_len, bool use_cpu, bool kv_f16, const std::string & spec, int32_t delay_ms,
+                          bool lean, bool fused) {
     llama_shadow_params p;
     p.n_gpu_layers = use_cpu ? 0 : 999;
     p.type_k       = kv_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
     p.type_v       = kv_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
     p.topk_logits  = true;
     p.lean_graph   = lean;
+    p.fused_graph  = fused;
+    std::printf("Anchor stage test: %s graph\n", fused ? "fused" : lean ? "lean" : "reference");
+    auto sh = llama_shadow::create(model_path, p);
+    if (!sh->reads_anchors()) {
+        std::fprintf(stderr, "--anchor-stage needs a line-A shadow that reads anchors\n");
+        return 2;
+    }
+    if (!sh->set_route_chunk_ends(sh->chunk_ends_from_spec(spec.empty() ? "pass" : spec))) {
+        std::fprintf(stderr, "invalid chunk spec '%s'\n", spec.c_str());
+        return 2;
+    }
+    const auto & ends = sh->route_chunk_ends();
+    const int32_t nv = sh->n_visits(), k = sh->n_expert_used(), r = sh->anchor_dim();
+    const int32_t n_names = (int32_t) anchors.shape.at(1);
+    const float * z = anchors.as_f32();
+    const int32_t P = prefill_len > 0 ? std::min(prefill_len, T - 1) : T / 2;
+
+    // prefill: anchors of positions < P written up front (the controller's multi-token path waits for all of them)
+    std::vector<float> rows((size_t) P * r);
+    for (int32_t j = 0; j < sh->n_anchor(); ++j) {
+        for (int32_t t = 0; t < P; ++t) {
+            std::memcpy(rows.data() + (size_t) t * r, z + ((size_t) t * n_names + j) * r, (size_t) r * sizeof(float));
+        }
+        sh->set_anchors(j, pos[0], P, rows.data());
+    }
+    llama_shadow_output out;
+    if (!sh->eval(tokens, pos, P, out)) {
+        std::fprintf(stderr, "prefill failed\n");
+        return 1;
+    }
+
+    staged_anchor_source src;
+    src.sh = sh.get();
+    src.z = z;
+    src.n_names = n_names;
+    src.delay_ms = delay_ms;
+    for (int32_t j = 0; j < sh->n_anchor(); ++j) {
+        src.last_first_visit = std::max(src.last_first_visit, sh->anchor_first_visit(j));
+    }
+    sh->set_anchor_source(&src);
+
+    std::vector<std::pair<int32_t, double>> released;   // (chunk end, ms after eval start)
+    llama_shadow_chunk_callback cb = [&](const llama_shadow_output &, int32_t, int32_t v1) {
+        released.emplace_back(v1, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - src.t0).count());
+    };
+    size_t exact = 0, total = 0, early_waits = 0, held_back = 0, steps = 0;
+    double max_err = 0.0, rel_before = 0.0, delayed_at = 0.0;
+    for (int32_t t = P; t < T; ++t) {
+        src.waits.clear();
+        released.clear();
+        src.t0 = std::chrono::steady_clock::now();
+        if (!sh->eval(&tokens[t], &pos[t], 1, out, cb)) {
+            std::fprintf(stderr, "staged decode %d failed\n", t);
+            return 1;
+        }
+        steps++;
+        if (src.waits.size() != (size_t) sh->n_anchor()) {
+            early_waits++;
+        }
+        double delayed = 1e30;
+        for (const auto & w : src.waits) {
+            if (sh->anchor_first_visit(w.first) == src.last_first_visit) {
+                delayed = std::min(delayed, w.second);
+            }
+        }
+        for (const auto & c : released) {
+            // only meaningful with a delay: without one the last anchors may well arrive before pass 2 is released
+            if (delay_ms > 0 && c.first <= src.last_first_visit && c.second > delayed) {
+                held_back++;
+            }
+            if (c.first == src.last_first_visit) {
+                rel_before += c.second;
+            }
+        }
+        delayed_at += delayed;
+        for (int32_t v = 0; v < nv; ++v) {
+            const int32_t * a = out.ids.data() + (size_t) v * k;
+            const int32_t * b = ref_topk + ((size_t) t * nv + v) * k;
+            std::vector<int32_t> sa(a, a + k), sb(b, b + k);
+            std::sort(sa.begin(), sa.end());
+            std::sort(sb.begin(), sb.end());
+            exact += sa == sb;
+            total++;
+            for (int32_t j = 0; j < k; ++j) {
+                const float ref = ref_logits[((size_t) t * nv + v) * E + a[j]];
+                max_err = std::max(max_err, (double) std::fabs(out.topk_logits[(size_t) v * k + j] - ref));
+            }
+        }
+    }
+    std::printf("Anchor stage test (%s, kv=%s, chunks %zu, delay %d ms on the anchors of visit %d): %zu decodes, exact top-k %zu/%zu, "
+                "max |topk logit - ref| = %.9g, decodes without exactly one wait per anchor = %zu, chunks released after the delayed anchors = %zu; "
+                "mean ms after eval start: chunk ending at visit %d released %.3f, delayed anchors arrived %.3f\n",
+            use_cpu ? "CPU" : "CUDA", kv_f16 ? "f16" : "f32", ends.size(), delay_ms, src.last_first_visit, steps, exact, total,
+            max_err, early_waits, held_back, src.last_first_visit, rel_before / std::max<size_t>(1, steps),
+            delayed_at / std::max<size_t>(1, steps));
+    return (exact == total && early_waits == 0 && held_back == 0) ? 0 : 1;
+}
+
+// Chunked release parity (--chunks SPEC): an unchunked and a chunked shadow, both in the live configuration (compact
+// outputs + top-k logits), run the same prefill and single-token decodes. Every decode's IDs, scores and top-k logits
+// must be bit-identical, both in the final output and in each chunk as the chunk callback saw it.
+int run_chunk_parity(const std::string & model_path, const int32_t * tokens, const int32_t * pos, int32_t T,
+                     int32_t prefill_len, bool use_cpu, bool kv_f16, const std::string & spec, int32_t bench_steps,
+                     bool lean, bool fused, bool hygiene) {
+    llama_shadow_params p;
+    p.n_gpu_layers = use_cpu ? 0 : 999;
+    p.type_k       = kv_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    p.type_v       = kv_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    p.topk_logits  = true;
+    p.lean_graph   = lean;
+    p.fused_graph  = fused;
+    // --hygiene: blocking-sync chunk events and top-k logit readback (the unchunked reference reads all logits, so
+    // the released top-k logits are checked against it)
+    p.blocking_events = hygiene;
+    p.topk_readback   = hygiene;
     llama_shadow_params pa = p;
-    pa.lean_graph = false;    // reference: the graph as it was (in-graph casts, query repeat, one chunk)
+    // reference: the graph as it was (in-graph casts, query repeat, one chunk); with --fused, the lean graph
+    pa.lean_graph  = fused;
+    pa.fused_graph = false;
     auto a = llama_shadow::create(model_path, pa);
     auto b = llama_shadow::create(model_path, p);
     auto c = llama_shadow::create(model_path, p);   // candidate graph, unchunked (timing only)
@@ -248,7 +391,11 @@ int run_chunk_parity(const std::string & model_path, const int32_t * tokens, con
     }
     const int32_t nv = a->n_visits(), k = a->n_expert_used();
     const int32_t P = prefill_len > 0 ? std::min(prefill_len, T - 1) : T / 2;
-    std::printf("Chunk parity: reference = original unchunked graph, candidate = chunked%s\n", lean ? " lean graph (precast F32 weights)" : "");
+    std::printf("Chunk parity: reference = %s unchunked graph, candidate = chunked%s\n", fused ? "lean" : "original",
+            fused ? " fused graph (stacked weights, fewer kernels)" : lean ? " lean graph (precast F32 weights)" : "");
+    if (hygiene) {
+        std::printf("Chunk parity: candidate with blocking-sync chunk events and top-k logit readback\n");
+    }
     std::printf("Chunk parity: spec '%s' -> %zu chunks, ends = %s; prefill %d, decodes %d (%s, kv=%s)\n", spec.c_str(),
             ends.size(), es.c_str(), P, T - P, use_cpu ? "CPU" : "CUDA", kv_f16 ? "f16" : "f32");
 
@@ -278,6 +425,22 @@ int run_chunk_parity(const std::string & model_path, const int32_t * tokens, con
         snap_logits.insert(snap_logits.end(), so.topk_logits.begin() + (size_t) v0 * k, so.topk_logits.begin() + (size_t) v1 * k);
     };
     size_t steps = 0, bad_final = 0, bad_snap = 0, bad_order = 0;
+    // top-k set agreement of the candidate's decodes with the reference (the measure for a non-bit-identical candidate)
+    int64_t set_total = 0, set_exact = 0, set_hits = 0;
+    auto add_sets = [&](const llama_shadow_output & ref, const llama_shadow_output & cand) {
+        std::vector<int32_t> r(k), s(k);
+        for (size_t o = 0; o + k <= ref.ids.size() && o + k <= cand.ids.size(); o += k) {
+            std::copy(ref.ids.begin() + o, ref.ids.begin() + o + k, r.begin());
+            std::copy(cand.ids.begin() + o, cand.ids.begin() + o + k, s.begin());
+            std::sort(r.begin(), r.end());
+            std::sort(s.begin(), s.end());
+            set_total++;
+            set_exact += r == s ? 1 : 0;
+            for (int32_t x : r) {
+                set_hits += std::binary_search(s.begin(), s.end(), x) ? 1 : 0;
+            }
+        }
+    };
     for (int32_t t = P; t < T; ++t) {
         snap_ids.clear(); snap_scores.clear(); snap_logits.clear(); seen_ends.clear();
         if (!a->eval(&tokens[t], &pos[t], 1, oa) || !b->eval(&tokens[t], &pos[t], 1, ob, cb)) {
@@ -287,15 +450,23 @@ int run_chunk_parity(const std::string & model_path, const int32_t * tokens, con
         steps++;
         bad_final += same(oa, ob) ? 0 : 1;
         bad_order += seen_ends == ends ? 0 : 1;
-        const bool snap_ok = snap_ids == oa.ids && snap_scores.size() == oa.scores.size() &&
-            std::memcmp(snap_scores.data(), oa.scores.data(), snap_scores.size() * sizeof(float)) == 0 &&
-            std::memcmp(snap_logits.data(), oa.topk_logits.data(), snap_logits.size() * sizeof(float)) == 0;
+        add_sets(oa, ob);
+        // released chunks must equal the candidate's own final outputs (the reference's too when those are identical)
+        const bool snap_ok = snap_ids == ob.ids && snap_scores.size() == ob.scores.size() &&
+            std::memcmp(snap_scores.data(), ob.scores.data(), snap_scores.size() * sizeof(float)) == 0 &&
+            std::memcmp(snap_logits.data(), ob.topk_logits.data(), snap_logits.size() * sizeof(float)) == 0;
         bad_snap += snap_ok ? 0 : 1;
     }
     std::printf("Chunk parity: prefill outputs %s; %zu decodes: final outputs differ in %zu, released chunks differ in %zu, "
                 "chunk order wrong in %zu (%d visits x %d experts each)\n",
             bad_prefill ? "DIFFER" : "identical", steps, bad_final, bad_snap, bad_order, nv, k);
-    const bool ok = bad_prefill == 0 && bad_final == 0 && bad_snap == 0 && bad_order == 0 && steps > 0;
+    if (fused) {
+        std::printf("Fused parity: decodes vs lean reference, Top-%d agreement: exact_sets=%lld/%lld (%.4f%%)  mean_recall=%.6f\n",
+                k, (long long) set_exact, (long long) set_total, set_total ? 100.0 * set_exact / set_total : 0.0,
+                set_total ? (double) set_hits / ((double) set_total * k) : 0.0);
+    }
+    // a fused candidate is not bit-identical to the reference: its gate is the set agreement above (parity_gate.py)
+    const bool ok = (fused || (bad_prefill == 0 && bad_final == 0)) && bad_snap == 0 && bad_order == 0 && steps > 0;
 
     if (bench_steps > 0) {
         a->clear_kv();
@@ -346,10 +517,10 @@ int run_chunk_parity(const std::string & model_path, const int32_t * tokens, con
             std::snprintf(buf, sizeof(buf), "%s%d:%.3f", c ? "," : "", ends[c], med(rel[c]));
             rs += buf;
         }
-        std::printf("Chunk bench (%zu steps after %d-tok prefill, interleaved): unchunked (old graph) median %.3f ms (min %.3f); "
+        std::printf("Chunk bench (%zu steps after %d-tok prefill, interleaved): unchunked (%s graph) median %.3f ms (min %.3f); "
                     "unchunked candidate median %.3f ms (min %.3f); chunked candidate median %.3f ms (min %.3f); "
                     "chunk release median ms after eval start (end_visit:ms) = %s\n",
-                ta.size(), P, med(ta), mn(ta), med(td), mn(td), med(tb), mn(tb), rs.c_str());
+                ta.size(), P, fused ? "lean" : "old", med(ta), mn(ta), med(td), mn(td), med(tb), mn(tb), rs.c_str());
         std::printf("Chunk bench: chunked graph without callback median %.3f ms (min %.3f); host prep median %.3f / %.3f ms, "
                     "sched compute median %.3f / %.3f ms (unchunked / chunked); graph builds %zu / %zu\n",
                 med(tc), mn(tc), med(pa), med(pb), med(ca), med(cb2), a->last_eval_profile().n_builds, b->last_eval_profile().n_builds);
@@ -368,7 +539,14 @@ static void print_usage(const char * argv0) {
         "  --allow-diff                          return 0 even when top-k sets differ (e.g. F16)\n"
         "  --bench N                             time N incremental single-token decodes after prefill\n"
         "  --chunks SPEC                         chunked-release parity (unchunked vs chunked, bit for bit) and timing\n"
-        "  --lean                                with --chunks: candidate also uses precast F32 weights (lean_graph)\n",
+        "  --lean                                with --chunks: candidate also uses precast F32 weights (lean_graph)\n"
+        "  --hygiene                             with --chunks: blocking-sync chunk events and top-k logit readback\n"
+        "  --fused                               fused graph (fused_graph, implies lean); with --chunks the reference is\n"
+        "                                        the lean graph and the gate is top-k set agreement, not bit equality\n"
+        "  --anchor-stage DELAY_MS               line A: staged anchors written only when waited for (last stage delayed);\n"
+        "                                        uses --chunks SPEC (default pass) and --prefill-len\n"
+        "  --anchors proj|raw                    line A: feed the fixture's projected anchors, or its raw target\n"
+        "                                        states through the runtime projection (default: proj)\n",
         argv0);
 }
 
@@ -378,6 +556,8 @@ int main(int argc, char ** argv) {
     std::string model_path;
     std::string fixture_path;
     std::string mode = "full";
+    std::string anchor_mode = "proj";
+    int32_t anchor_stage_ms = -1;
     int32_t prefill_len = -1;
     bool use_cpu = false;
     bool kv_f16 = false;
@@ -386,6 +566,9 @@ int main(int argc, char ** argv) {
     int32_t bench_steps = 0;
     std::string chunks_spec;
     bool lean = false;
+    bool fused = false;
+    bool hygiene = false;
+    std::string backend_params;
 
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -405,12 +588,22 @@ int main(int argc, char ** argv) {
             check_residuals = true;
         } else if (arg == "--allow-diff") {
             allow_diff = true;
+        } else if (arg == "--anchor-stage" && i + 1 < argc) {
+            anchor_stage_ms = std::atoi(argv[++i]);
+        } else if (arg == "--anchors" && i + 1 < argc) {
+            anchor_mode = argv[++i];
         } else if (arg == "--bench" && i + 1 < argc) {
             bench_steps = std::atoi(argv[++i]);
         } else if (arg == "--chunks" && i + 1 < argc) {
             chunks_spec = argv[++i];
+        } else if (arg == "--backend-params" && i + 1 < argc) {
+            backend_params = argv[++i];
         } else if (arg == "--lean") {
             lean = true;
+        } else if (arg == "--fused") {
+            fused = true;
+        } else if (arg == "--hygiene") {
+            hygiene = true;
         } else {
             print_usage(argv[0]);
             return 2;
@@ -442,8 +635,18 @@ int main(int argc, char ** argv) {
         const float   * ref_probs  = prob_arr.as_f32();
         const int32_t * ref_topk   = topk_arr.as_i32();
 
+        if (anchor_stage_ms >= 0) {
+            if (!npz.count("anchors")) {
+                std::fprintf(stderr, "--anchor-stage needs a fixture with 'anchors'\n");
+                return 1;
+            }
+            const int rc = run_anchor_stage_test(model_path, npz.at("anchors"), tokens, pos, ref_topk, ref_logits, T, E,
+                    prefill_len, use_cpu, kv_f16, chunks_spec, anchor_stage_ms, lean, fused);
+            llama_backend_free();
+            return rc;
+        }
         if (!chunks_spec.empty()) {
-            const int rc = run_chunk_parity(model_path, tokens, pos, T, prefill_len, use_cpu, kv_f16, chunks_spec, bench_steps, lean);
+            const int rc = run_chunk_parity(model_path, tokens, pos, T, prefill_len, use_cpu, kv_f16, chunks_spec, bench_steps, lean, fused, hygiene);
             llama_backend_free();
             return rc;
         }
@@ -455,6 +658,8 @@ int main(int argc, char ** argv) {
         sparams.type_v            = kv_f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
         sparams.keep_full_outputs = true;
         sparams.lean_graph        = lean;
+        sparams.fused_graph       = fused;
+        sparams.backend_params    = backend_params;
         if (check_residuals && mode == "full") {
             sparams.cb_eval    = capture_residuals_cb;
             sparams.cb_eval_ud = &cap;
@@ -480,6 +685,68 @@ int main(int argc, char ** argv) {
                     std::fprintf(stderr, "Schedule mismatch at visit %d\n", v);
                     return 1;
                 }
+            }
+        }
+
+        // Line A: fill the anchor store from the fixture ([T, n_anchor_names, D], positions contiguous from pos[0])
+        if (shadow->reads_anchors()) {
+            const bool raw = anchor_mode == "raw";
+            if (!raw && anchor_mode != "proj") {
+                std::fprintf(stderr, "Unknown --anchors %s\n", anchor_mode.c_str());
+                return 2;
+            }
+            const char * key = raw ? "anchors_raw" : "anchors";
+            if (!npz.count(key)) {
+                std::fprintf(stderr, "Line-A shadow needs fixture array '%s'\n", key);
+                return 1;
+            }
+            const auto & arr = npz.at(key);
+            const int32_t n_names = (int32_t) arr.shape.at(1);
+            const int32_t D       = (int32_t) arr.shape.at(2);
+            const int32_t want    = raw ? shadow->anchor_width() : shadow->anchor_dim();
+            if ((int32_t) arr.shape.at(0) != T || n_names < shadow->n_anchor() || D != want) {
+                std::fprintf(stderr, "Anchor array %s has shape [%d, %d, %d], expected [%d, >= %d, %d]\n", key,
+                        (int) arr.shape.at(0), n_names, D, T, shadow->n_anchor(), want);
+                return 1;
+            }
+            for (int32_t t = 1; t < T; ++t) {
+                if (pos[t] != pos[0] + t) {
+                    std::fprintf(stderr, "Anchor fixtures need contiguous positions\n");
+                    return 1;
+                }
+            }
+            const float * src = arr.as_f32();
+            std::vector<float> rows((size_t) T * D);
+            double proj_err = 0.0;
+            for (int32_t j = 0; j < shadow->n_anchor(); ++j) {
+                for (int32_t t = 0; t < T; ++t) {
+                    std::memcpy(rows.data() + (size_t) t * D, src + ((size_t) t * n_names + j) * D, (size_t) D * sizeof(float));
+                }
+                const bool ok = raw ? shadow->project_anchors(j, pos[0], T, rows.data())
+                                    : shadow->set_anchors(j, pos[0], T, rows.data());
+                if (!ok) {
+                    std::fprintf(stderr, "Writing anchor %d failed\n", j);
+                    return 1;
+                }
+                if (raw && npz.count("anchors")) {
+                    // the runtime projection against the PyTorch one (F32, different summation order)
+                    const auto & ref = npz.at("anchors");
+                    const int32_t r = shadow->anchor_dim();
+                    std::vector<float> z((size_t) T * r);
+                    shadow->get_anchors(j, pos[0], T, z.data());
+                    for (int32_t t = 0; t < T; ++t) {
+                        for (int32_t c = 0; c < r; ++c) {
+                            const float e = ref.as_f32()[((size_t) t * ref.shape.at(1) + j) * r + c];
+                            proj_err = std::max(proj_err, (double) std::fabs(z[(size_t) t * r + c] - e));
+                        }
+                    }
+                }
+            }
+            std::printf("anchors: %s, %d injected (%s, %s), dim %d, width %d%s", key, shadow->n_anchor(),
+                    shadow->stage().c_str(), shadow->anchor_inject().c_str(), shadow->anchor_dim(), shadow->anchor_width(),
+                    raw ? "" : "\n");
+            if (raw) {
+                std::printf(", projection max_abs_err vs fixture = %.9g\n", proj_err);
             }
         }
 

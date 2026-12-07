@@ -1557,6 +1557,8 @@ void llm_graph_result::reset() {
     t_route_chunk_logits.clear();
     t_route_chunk_ids.clear();
     t_route_chunk_scores.clear();
+    t_route_chunk_topk.clear();
+    t_anchor_taps.clear();
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1742,6 +1744,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
+    anchor_taps      (params.anchor_taps),
     samplers         (params.samplers),
     cb_func          (params.cb),
     res              (params.res),
