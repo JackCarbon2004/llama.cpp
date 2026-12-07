@@ -14,6 +14,7 @@
 // windows.i32: raw little-endian int32 [W, S] (S given by --tf-seq, default 1024). Every other argument goes to
 // common_params_parse. The context must hold P-1+N tokens.
 
+#include "fakegpu.h"
 #include "arg.h"
 #include "common.h"
 #include "llama.h"
@@ -141,6 +142,7 @@ int main(int argc, char ** argv) {
     }
 
     llama_backend_init();
+    llama_fakegpu_register();   // LLAMA_FAKEGPU=1: a stand-in GPU for tests (tools/shadow-fakegpu)
     llama_numa_init(params.numa);
     auto init = common_init_from_params(params);
     llama_context * ctx   = init->context();

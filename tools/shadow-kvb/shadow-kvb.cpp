@@ -13,6 +13,7 @@
 //            cells < s of the same cache). This is the controller's deferred prefill job.
 //
 //   llama-shadow-kvb -m target.gguf -s shadow.gguf -t tokens.i32 -n 200 --mode steps --ctk f32 --fa on -o out/run
+#include "fakegpu.h"
 #include "llama.h"
 #include "llama-kvb.h"
 #include "llama-shadow.h"
@@ -92,6 +93,7 @@ int main(int argc, char ** argv) {
     }
 
     llama_backend_init();
+    llama_fakegpu_register();   // LLAMA_FAKEGPU=1: a stand-in GPU for tests (tools/shadow-fakegpu)
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = ngl;
     llama_model * model = llama_model_load_from_file(target_path.c_str(), mp);

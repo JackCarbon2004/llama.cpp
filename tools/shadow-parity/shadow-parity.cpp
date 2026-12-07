@@ -1,3 +1,4 @@
+#include "fakegpu.h"
 #include "llama.h"
 #include "llama-shadow.h"
 #include "ggml-backend.h"
@@ -615,6 +616,7 @@ int main(int argc, char ** argv) {
     }
 
     llama_backend_init();
+    llama_fakegpu_register();   // LLAMA_FAKEGPU=1: a stand-in GPU for tests (tools/shadow-fakegpu)
 
     try {
         const auto npz = load_npz(fixture_path);

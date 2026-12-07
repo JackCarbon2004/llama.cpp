@@ -1,3 +1,4 @@
+#include "fakegpu.h"
 #include "llama-moe-cache.h"
 #include "llama-moe-clock.h"
 #include "llama-moe-inflight.h"
@@ -1295,6 +1296,7 @@ int main(int argc, char ** argv) {
     }
 
     llama_backend_init();
+    llama_fakegpu_register();   // LLAMA_FAKEGPU=1: a stand-in GPU for tests (tools/shadow-fakegpu)
 
     run_test("lead_window_and_retirement",     test_lead_window_and_retirement());
     run_test("pump_ingest_from_prev_token",    test_pump_ingest_from_previous_token());
