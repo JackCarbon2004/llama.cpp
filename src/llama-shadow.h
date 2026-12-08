@@ -222,6 +222,9 @@ public:
     LLAMA_API bool get_anchors(int32_t j, llama_pos pos0, int32_t n, float * z) const;
     LLAMA_API void set_anchor_source(llama_shadow_anchor_source * source);
     LLAMA_API ggml_backend_t compute_backend() const; // the shadow's GPU backend (own stream), else its CPU backend
+    // LLAMA_SHADOW_CPU (0035, llama-shadow-cpu.h): the shadow runs on the fused host-side runner; it has no compute backend
+    LLAMA_API bool        on_cpu_runner() const;
+    LLAMA_API std::string cpu_runner_summary() const;
 
     // KV-borrow (0028, llama-kvb.h): the GGUF's borrow geometry (kvb_kv_heads() == 0: no borrow). set_kv_borrow links
     // the target's KV cache: the caller owns the link and refreshes link->caches (its cell snapshot) before each eval;

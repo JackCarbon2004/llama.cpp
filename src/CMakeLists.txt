@@ -31,6 +31,7 @@ set(LLAMA_CORE_SOURCES
     llama-moe-cache.cpp
     llama-moe-clock.cpp
     llama-shadow.cpp
+    llama-shadow-cpu.cpp
     llama-kvb.cpp
     llama-anchor-taps.cpp
     llama-shadow-heads.cpp
@@ -67,6 +68,13 @@ set_target_properties(llama PROPERTIES
 # exclude non-model sources from unity build
 set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+
+# llama-shadow-cpu.cpp (0035): its kernels are AVX2 intrinsics behind a runtime check. GCC and Clang compile them through
+# a per-function target attribute; MSVC has none and encodes the code around the intrinsics as legacy SSE unless /arch
+# says otherwise (an AVX-SSE transition at every call), so a native or AVX2 MSVC build compiles this one file with it
+if (MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64" AND (GGML_NATIVE OR GGML_AVX2))
+    set_source_files_properties(llama-shadow-cpu.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+endif()
 
 configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
 

@@ -1,5 +1,6 @@
 #include "llama-shadow.h"
 
+#include "llama-shadow-cpu.h"
 #include "llama-adapter.h"
 #include "llama-arch.h"
 #include "llama-batch.h"
@@ -85,6 +86,10 @@ struct llama_shadow::impl {
     llama_pos                         anchor_pos_end = 0;
     llama_pos                         pos_offset     = 0;   // LLAMA_SHADOW_SLIDE: target position = shadow position + this
 
+    // LLAMA_SHADOW_CPU=1 (0035, llama-shadow-cpu.h): the gpt-oss shadow runs in host memory with fused loops; no backend,
+    // scheduler, graph or KV memory of this struct exists then, and eval / clear_kv / set_kv_borrow go to the runner
+    std::unique_ptr<llama_shadow_cpu> cpu;
+
     bool prepare_anchor_waits(const llama_ubatch & ubatch) {
         anchor_pos_end = 0;
         for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
@@ -125,6 +130,13 @@ struct llama_shadow::impl {
     }
 
     impl(const std::string & gguf_path, const llama_shadow_params & p) : params(p) {
+        const char * cpu_env  = getenv("LLAMA_SHADOW_CPU");
+        const bool   want_cpu = cpu_env && *cpu_env && *cpu_env != '0';
+        if (want_cpu) {
+            params.n_gpu_layers = 0;       // the weights stay in host memory (mapped); nothing is put on a device
+            params.lean_graph   = false;
+            params.fused_graph  = false;
+        }
         llama_model_params mparams = llama_model_default_params();
         mparams.n_gpu_layers = params.n_gpu_layers;
         mparams.split_mode   = LLAMA_SPLIT_MODE_NONE;
@@ -157,10 +169,17 @@ struct llama_shadow::impl {
         }
         shadow_model = static_cast<const llama_model_inkling2_shadow *>(model_raw);
 
+        if (want_cpu && model_raw->arch != LLM_ARCH_GPTOSS_SHADOW) {
+            llama_model_free(model_raw);
+            model_raw = nullptr;
+            throw std::runtime_error("llama_shadow: LLAMA_SHADOW_CPU covers gptoss_shadow models only");
+        }
         if (params.lean_graph || params.fused_graph) {
             precast_small_f16();
         }
-        fold_kvb_norm();
+        if (!want_cpu) {
+            fold_kvb_norm();   // the runner folds the borrow's LayerNorm itself
+        }
         if (params.fused_graph) {
             build_fused_weights();
         }
@@ -198,6 +217,21 @@ struct llama_shadow::impl {
         cparams.cb_eval                = params.cb_eval;
         cparams.cb_eval_user_data      = params.cb_eval_ud;
         cparams.embeddings_layer_inp.resize(hparams.n_layer() + 1, false);
+
+        if (want_cpu) {
+            try {
+                cpu = llama_shadow_cpu::create(*gptoss(), n_ctx, std::max(1, params.n_threads), params.type_k);
+            } catch (...) {
+                llama_model_free(model_raw);
+                model_raw = nullptr;
+                throw;
+            }
+            kv_type_k = kv_type_v = params.type_k == GGML_TYPE_F16 || params.type_k == GGML_TYPE_F32 ? params.type_k
+                    : weight_type_of(model_raw) == GGML_TYPE_F32 ? GGML_TYPE_F32 : GGML_TYPE_F16;
+            LLAMA_LOG_INFO("llama_shadow: CPU runner (LLAMA_SHADOW_CPU): %s; %.2f MiB of its own host memory, no VRAM\n",
+                    cpu->describe().c_str(), cpu->host_bytes() / (1024.0 * 1024.0));
+            return;
+        }
 
         cvec   = std::make_unique<llama_adapter_cvec>();
         loras  = std::make_unique<llama_adapter_loras>();
@@ -942,6 +976,24 @@ struct llama_shadow::impl {
         }
         const int64_t t_start = ggml_time_us();
         prof.prep_us = prof.compute_us = prof.read_us = 0;
+        if (cpu) {
+            if (const auto * g = gptoss(); g->has_kvb()) {
+                auto * link = const_cast<llama_kvb_link *>(g->kvb_link);
+                if (link == nullptr || link->caches.empty()) {
+                    LLAMA_LOG_ERROR("%s: a KV-borrow shadow was evaluated without a linked target KV cache\n", __func__);
+                    return false;
+                }
+                link->pos_offset = pos_offset;
+            }
+            llama_shadow_cpu::eval_opts o;
+            o.keep_full_outputs = params.keep_full_outputs;
+            o.topk_logits       = params.topk_logits;
+            o.chunk_ends        = &shadow_model->route_chunk_ends;
+            o.on_chunk          = on_chunk;
+            const bool ok = cpu->eval(tokens, pos, n_tokens, out, o);
+            prof.compute_us = ggml_time_us() - t_start;
+            return ok;
+        }
         if (const auto * g = gptoss(); g && g->has_kvb()) {
             // KV-borrow (0028): the caller's snapshot of the target cache must be in place for this eval
             auto * link = const_cast<llama_kvb_link *>(g->kvb_link);
@@ -1199,6 +1251,9 @@ struct llama_shadow::impl {
     }
 
     void clear_kv() {
+        if (cpu) {
+            cpu->clear_kv();
+        }
         if (memory) {
             memory->clear(true);
         }
@@ -1215,6 +1270,12 @@ struct llama_shadow::impl {
         if (g == nullptr || !g->has_kvb()) {
             return;
         }
+        if (cpu) {
+            std::string err;
+            if (!cpu->set_kv_borrow(link, err)) {
+                throw std::runtime_error("llama_shadow: CPU runner: " + err);
+            }
+        }
         g->kvb_link = link;
         gf_active = false;   // the graph holds views of the linked cache
     }
@@ -1222,6 +1283,11 @@ struct llama_shadow::impl {
     // LLAMA_SHADOW_SLIDE (0018): positions passed to eval are shadow positions; the anchor store keeps target rows, so
     // the graph reads row (position + offset) and the anchor waits are for target positions. Call with the KV cleared.
     bool set_pos_offset(llama_pos off) {
+        if (cpu) {
+            // the runner keeps its own K/V by shadow position; a KV-borrow shadow cannot slide (the controller refuses)
+            pos_offset = off;
+            return off >= 0;
+        }
         if (off < 0 || (uint32_t) off + cparams.n_ctx > n_anchor_rows) {
             LLAMA_LOG_ERROR("%s: offset %d + context %u exceeds the anchor store's %u rows\n", __func__, (int) off,
                     cparams.n_ctx, n_anchor_rows);
@@ -1447,7 +1513,24 @@ uint32_t llama_shadow::anchor_rows()   const { return pimpl->n_anchor_rows; }
 int32_t  llama_shadow::anchor_tap_visit(int32_t j)   const { return pimpl->shadow_model->anchor_tap_visit(j); }
 int32_t  llama_shadow::anchor_first_visit(int32_t j) const { return pimpl->shadow_model->anchor_first_visit(j); }
 ggml_tensor * llama_shadow::anchor_store(int32_t j) const { return pimpl->store(j); }
-ggml_backend_t llama_shadow::compute_backend() const { return pimpl->backend_ptrs[0]; }
+ggml_backend_t llama_shadow::compute_backend() const { return pimpl->backend_ptrs.empty() ? nullptr : pimpl->backend_ptrs[0]; }
+bool llama_shadow::on_cpu_runner() const { return pimpl->cpu != nullptr; }
+std::string llama_shadow::cpu_runner_summary() const {
+    if (!pimpl->cpu) {
+        return "";
+    }
+    const auto c = pimpl->cpu->stats();
+    const double ne = c.evals ? 1000.0 * (double) c.evals : 1.0;
+    return format("evals = %llu (%.3f ms each: q/k/v %.3f, attention %.3f, borrow %.3f, router %.3f, experts %.3f; first forecast after %.3f ms), "
+                  "K/V readback = %llu calls, %llu rows, %.2f MiB, %.3f ms per call, "
+                  "prefill = %llu tokens in %.2f ms, own host memory = %.2f MiB",
+            (unsigned long long) c.evals, c.evals ? c.eval_us / 1000.0 / c.evals : 0.0,
+            c.phase_us[0] / ne, c.phase_us[1] / ne, c.phase_us[2] / ne, c.phase_us[3] / ne, c.phase_us[4] / ne,
+            c.evals ? c.first_us / 1000.0 / c.evals : 0.0,
+            (unsigned long long) c.mirror_calls, (unsigned long long) c.mirror_rows, c.mirror_bytes / (1024.0 * 1024.0),
+            c.mirror_calls ? c.mirror_us / 1000.0 / c.mirror_calls : 0.0,
+            (unsigned long long) c.prefill_tok, c.prefill_us / 1000.0, pimpl->cpu->host_bytes() / (1024.0 * 1024.0));
+}
 void llama_shadow::set_anchor_source(llama_shadow_anchor_source * source) { pimpl->anchor_src = source; }
 
 ggml_tensor * llama_shadow::build_anchor_projection(ggml_context * ctx, ggml_tensor * x, int32_t j) const {

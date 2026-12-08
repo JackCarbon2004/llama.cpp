@@ -1434,6 +1434,10 @@ struct llama_context::shadow_controller {
                 throw std::runtime_error(format("target has %zu layers, the shadow %d", kvb_link.layers.size(), shadow->n_visits()));
             }
             ggml_backend_t be = shadow->compute_backend();
+            // LLAMA_SHADOW_CPU (0035): the runner mirrors the target's K/V rows in host memory (a batched readback per
+            // eval), so nothing of the target's cache has to be readable by a shadow backend; set_kv_borrow checks what
+            // the mirror covers (F16 / F32 K/V, V not transposed, no rotations) and throws otherwise
+            const bool on_cpu = shadow->on_cpu_runner();
             for (int32_t il = 0; il < (int32_t) kvb_link.layers.size(); ++il) {
                 const auto & L = kvb_link.layers[il];
                 if (L.n_head_kv != shadow->kvb_kv_heads() || L.head_dim != shadow->kvb_head_dim()) {
@@ -1444,6 +1448,9 @@ struct llama_context::shadow_controller {
                     throw std::runtime_error(format("layer %d: target %s, the shadow was trained on a %s layer", il,
                             L.swa ? "sliding" : "full", shadow->kvb_sliding(il) ? "sliding" : "full"));
                 }
+                if (on_cpu) {
+                    continue;
+                }
                 for (ggml_tensor * t : { L.k, L.v }) {
                     if (t == nullptr || t->buffer == nullptr ||
                             !ggml_backend_supports_buft(be, ggml_backend_buffer_get_type(t->buffer))) {
@@ -1452,7 +1459,7 @@ struct llama_context::shadow_controller {
                     }
                 }
             }
-            {
+            if (!on_cpu) {
                 // the attention op itself must run on the shadow's backend reading the cache view in place (a CUDA build
                 // without flash-attention kernels would otherwise copy the cache to the CPU every layer, every token)
                 ggml_init_params ip = { 8 * ggml_tensor_overhead() + ggml_graph_overhead(), nullptr, true };
@@ -1499,9 +1506,9 @@ struct llama_context::shadow_controller {
             kvb_ctx   = ctx;
             kvb_on    = true;
             shadow->set_kv_borrow(&kvb_link);
-            LLAMA_LOG_INFO("llama_shadow: KV-borrow linked (G = %d, D = %d, r = %d, window = %d): %s\n",
+            LLAMA_LOG_INFO("llama_shadow: KV-borrow linked (G = %d, D = %d, r = %d, window = %d%s): %s\n",
                     shadow->kvb_kv_heads(), shadow->kvb_head_dim(), shadow->kvb_queries(), shadow->kvb_window(),
-                    kvb_link.desc.c_str());
+                    on_cpu ? ", host mirror" : "", kvb_link.desc.c_str());
         } catch (const std::exception & e) {
             LLAMA_LOG_WARN("llama_shadow: KV-borrow link failed (%s)\n", e.what());
             disable("KV-borrow shadow without a readable target KV cache");
@@ -1881,6 +1888,9 @@ struct llama_context::shadow_controller {
                     kvb_snapshots, kvb_deferred_jobs, kvb_wait_us / 1000.0);
             LLAMA_LOG_INFO("llama_shadow: KV-borrow: target ubatches that waited for an older borrow job = %zu (%.2f ms in all)\n",
                     kvb_order_waits, kvb_order_wait_us / 1000.0);
+        }
+        if (shadow && shadow->on_cpu_runner()) {
+            LLAMA_LOG_INFO("llama_shadow: cpu runner: %s\n", shadow->cpu_runner_summary().c_str());
         }
         LLAMA_LOG_INFO("llama_shadow: summary: mode=%s, discard=%d, active=%d%s%s, vram=%.2f MiB (w=%.2f kv=%.2f cmp=%.2f)\n",
                 sync_mode ? "blocking" : "async",

@@ -127,6 +127,8 @@ int main(int argc, char ** argv) {
         return 1;
     }
     fprintf(stderr, "link: %s\n", link.desc.c_str());
+    // --no-borrow: a token-only shadow, timed (and its logits written) in the same step order, without the link
+    const bool no_borrow = getenv("KVB_NO_BORROW") != nullptr;
 
     llama_shadow_params sp;
     sp.n_gpu_layers      = ngl;
@@ -134,24 +136,31 @@ int main(int argc, char ** argv) {
     sp.keep_full_outputs = true;
     sp.type_k = sp.type_v = GGML_TYPE_F32;
     auto shadow = llama_shadow::create(shadow_path, sp);
-    if (!shadow || shadow->kvb_kv_heads() <= 0) {
-        fprintf(stderr, "%s is not a KV-borrow shadow\n", shadow_path.c_str());
+    if (!shadow || (shadow->kvb_kv_heads() <= 0) != no_borrow) {
+        fprintf(stderr, "%s is %sa KV-borrow shadow (KVB_NO_BORROW=1 runs a token-only one)\n", shadow_path.c_str(), no_borrow ? "" : "not ");
         return 1;
     }
     const int L = shadow->n_visits(), E = shadow->n_expert();
-    if ((int) link.layers.size() != L || shadow->kvb_window() != link.n_swa) {
+    if (no_borrow) {
+        if ((int) link.layers.size() != L) {
+            fprintf(stderr, "shadow (%d layers) does not match the target (%zu)\n", L, link.layers.size());
+            return 1;
+        }
+    } else if ((int) link.layers.size() != L || shadow->kvb_window() != link.n_swa) {
         fprintf(stderr, "shadow (%d layers, window %d) does not match the target (%zu, %d)\n", L, shadow->kvb_window(),
                 link.layers.size(), link.n_swa);
         return 1;
     }
-    for (int il = 0; il < L; ++il) {
+    for (int il = 0; il < L && !no_borrow; ++il) {
         if (link.layers[il].swa != shadow->kvb_sliding(il) || link.layers[il].n_head_kv != shadow->kvb_kv_heads() ||
                 link.layers[il].head_dim != shadow->kvb_head_dim()) {
             fprintf(stderr, "layer %d: target and shadow disagree on the borrow geometry\n", il);
             return 1;
         }
     }
-    shadow->set_kv_borrow(&link);
+    if (!no_borrow) {
+        shadow->set_kv_borrow(&link);
+    }
     fprintf(stderr, "shadow loaded: %d layers, %d experts, borrow G %d D %d r %d\n", L, E, shadow->kvb_kv_heads(),
             shadow->kvb_head_dim(), shadow->kvb_queries());
 
@@ -221,7 +230,7 @@ int main(int argc, char ** argv) {
 
     // the target's K/V by position, read back from the cache storage
     llama_kvb_snapshot(ctx, link.caches);
-    const int G = shadow->kvb_kv_heads(), D = shadow->kvb_head_dim();
+    const int G = link.layers[0].n_head_kv, D = link.layers[0].head_dim;
     std::vector<float> kv((size_t) L * 2 * G * n * D, NAN);
     std::vector<uint8_t> raw;
     std::vector<float> row;
@@ -289,7 +298,7 @@ int main(int argc, char ** argv) {
         FILE * f = fopen((out + ".json").c_str(), "w");
         fprintf(f, "{\"n\": %d, \"layers\": %d, \"experts\": %d, \"kv_heads\": %d, \"head_dim\": %d, \"queries\": %d, "
                    "\"window\": %d, \"mode\": \"%s\", \"ctk\": \"%s\", \"ctv\": \"%s\", \"fa\": \"%s\", \"link\": \"%s\", "
-                   "\"sliding\": [", n, L, E, G, D, shadow->kvb_queries(), link.n_swa, mode.c_str(), ctk.c_str(),
+                   "\"sliding\": [", n, L, E, G, D, no_borrow ? 0 : shadow->kvb_queries(), link.n_swa, mode.c_str(), ctk.c_str(),
                 ctv.c_str(), fa.c_str(), link.desc.c_str());
         for (int il = 0; il < L; ++il) {
             fprintf(f, "%s%d", il ? ", " : "", link.layers[il].swa ? 1 : 0);
@@ -317,6 +326,9 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "wrote %s.{logits.f32, kv.f32, json}: n = %d, %d layers, %d experts, mode %s, graph builds %zu\n",
             out.c_str(), n, L, E, mode.c_str(), shadow->last_eval_profile().n_builds);
 
+    if (shadow->on_cpu_runner()) {
+        fprintf(stderr, "cpu runner: %s\n", shadow->cpu_runner_summary().c_str());
+    }
     shadow.reset();
     llama_free(ctx);
     llama_model_free(model);
