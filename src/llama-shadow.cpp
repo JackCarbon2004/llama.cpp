@@ -1523,13 +1523,14 @@ std::string llama_shadow::cpu_runner_summary() const {
     const double ne = c.evals ? 1000.0 * (double) c.evals : 1.0;
     return format("evals = %llu (%.3f ms each: q/k/v %.3f, attention %.3f, borrow %.3f, router %.3f, experts %.3f; first forecast after %.3f ms), "
                   "K/V readback = %llu calls, %llu rows, %.2f MiB, %.3f ms per call, "
-                  "prefill = %llu tokens in %.2f ms, own host memory = %.2f MiB",
+                  "prefill = %llu tokens in %.2f ms, own host memory = %.2f MiB; %s",
             (unsigned long long) c.evals, c.evals ? c.eval_us / 1000.0 / c.evals : 0.0,
             c.phase_us[0] / ne, c.phase_us[1] / ne, c.phase_us[2] / ne, c.phase_us[3] / ne, c.phase_us[4] / ne,
             c.evals ? c.first_us / 1000.0 / c.evals : 0.0,
             (unsigned long long) c.mirror_calls, (unsigned long long) c.mirror_rows, c.mirror_bytes / (1024.0 * 1024.0),
             c.mirror_calls ? c.mirror_us / 1000.0 / c.mirror_calls : 0.0,
-            (unsigned long long) c.prefill_tok, c.prefill_us / 1000.0, pimpl->cpu->host_bytes() / (1024.0 * 1024.0));
+            (unsigned long long) c.prefill_tok, c.prefill_us / 1000.0, pimpl->cpu->host_bytes() / (1024.0 * 1024.0),
+            pimpl->cpu->describe().c_str());
 }
 void llama_shadow::set_anchor_source(llama_shadow_anchor_source * source) { pimpl->anchor_src = source; }
 

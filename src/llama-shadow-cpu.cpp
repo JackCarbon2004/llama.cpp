@@ -6,17 +6,23 @@
 
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "ggml-cpp.h"
 #include "ggml-cpu.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
+
+#if defined(__linux__)
+#    include <sys/mman.h>
+#endif
 
 #if defined(__x86_64__) || defined(_M_X64)
 #    include <immintrin.h>
@@ -808,6 +814,62 @@ struct mat {
         prefetch_bytes(w16 ? (const void *) (w16 + row0 * stride) : (const void *) (w32 + row0 * stride), bytes);
     }
     size_t own_bytes() const { return own.size() * sizeof(ggml_fp16_t); }
+
+    // the bytes of a matrix read in place (0 when it was converted), and moving them to `dst`
+    size_t in_place_bytes(int64_t rows) const {
+        return own.empty() ? (size_t) rows * stride * (w16 ? sizeof(ggml_fp16_t) : sizeof(float)) : 0;
+    }
+    void move_to(void * dst, size_t bytes) {
+        memcpy(dst, w16 ? (const void *) w16 : (const void *) w32, bytes);
+        if (w16) {
+            w16 = (const ggml_fp16_t *) dst;
+        } else {
+            w32 = (const float *) dst;
+        }
+    }
+};
+
+// One block of anonymous memory for the weights (LLAMA_SHADOW_CPU_COPY, on by default): the mapped GGUF's pages are 4 KiB
+// page-cache pages wherever the file was first read (another NUMA node, perhaps), and a token reads every matrix once,
+// cold. A private copy is placed by first touch on the node this thread runs on and, on Linux, may be backed by huge
+// pages (fewer TLB misses on reads that are already bound by memory latency).
+struct arena {
+    void * base  = nullptr;
+    size_t bytes = 0;
+    bool   mapped = false;
+
+    bool alloc(size_t n) {
+        if (n == 0) {
+            return false;
+        }
+#if defined(__linux__)
+        const size_t huge = (size_t) 2 << 20;
+        const size_t sz   = (n + huge - 1) / huge * huge;
+        void * p = mmap(nullptr, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p != MAP_FAILED) {
+            madvise(p, sz, MADV_HUGEPAGE);
+            base   = p;
+            bytes  = sz;
+            mapped = true;
+            return true;
+        }
+#endif
+        base  = malloc(n);
+        bytes = base ? n : 0;
+        return base != nullptr;
+    }
+    ~arena() {
+        if (base == nullptr) {
+            return;
+        }
+#if defined(__linux__)
+        if (mapped) {
+            munmap(base, bytes);
+            return;
+        }
+#endif
+        free(base);
+    }
 };
 
 struct layer_w {
@@ -848,6 +910,7 @@ struct llama_shadow_cpu::impl {
     std::vector<float>       pos_emb;         // [n_ctx][W]
 
     std::vector<layer_w> layers;
+    arena                weights;   // the matrices' private copy (LLAMA_SHADOW_CPU_COPY), in the order a token reads them
 
     // own K/V by position: [L][2][n_ctx][W]; F16 unless every weight is F32 (the stock shadow's automatic KV type)
     bool                     kv_f16 = true;
@@ -862,7 +925,13 @@ struct llama_shadow_cpu::impl {
     const llama_kvb_link * link = nullptr;
     ggml_type            m_type = GGML_TYPE_F16;    // the target cache's K/V type: F16 or F32
     size_t               m_row  = 0;                // bytes of one position's K (or V) row: G * D elements
-    std::vector<uint8_t> mbuf;                      // the mirror: [L][2][n_ctx] rows by target position
+    // The mirror: [L][2][n_ctx] rows by target position. In the target device's pinned host memory when it has such a
+    // buffer type, so the per-token readback is a queue of truly asynchronous copies and one wait (to pageable memory
+    // each small device-to-host copy blocks); else plain memory.
+    std::vector<uint8_t>    mbuf;
+    ggml_backend_buffer_ptr mpin;
+    uint8_t *               mptr   = nullptr;
+    size_t                  mbytes = 0;
     std::vector<std::vector<uint8_t>> mhave;        // [cache][n_ctx]: the position's rows of that cache are mirrored
     std::vector<std::vector<float>>   rope_ff;      // [L]: the target's rotary frequency factors, when it has any
     // scratch of mirror_update
@@ -1017,6 +1086,40 @@ struct llama_shadow_cpu::impl {
             }
         }
 
+        // the matrices that are read in place move to one private block, in the order a token reads them
+        bool copy = true;
+        if (const char * v = getenv("LLAMA_SHADOW_CPU_COPY"); v && *v == '0') {
+            copy = false;
+        }
+        struct item { mat * m; int64_t rows; };
+        std::vector<item> items;
+        size_t total = 0;
+        for (auto & lw : layers) {
+            for (const item & it : { item{ &lw.wq, W }, item{ &lw.wk, W }, item{ &lw.wv, W }, item{ &lw.wo, W },
+                                     item{ &lw.bwq, HD }, item{ &lw.bwo, W }, item{ &lw.wg, E },
+                                     item{ &lw.up, (int64_t) E * n_ff }, item{ &lw.dn, (int64_t) E * W } }) {
+                if (it.m->w16 == nullptr && it.m->w32 == nullptr) {
+                    continue;   // no borrow block
+                }
+                const size_t b = it.m->in_place_bytes(it.rows);
+                if (b > 0) {
+                    items.push_back(it);
+                    total += (b + 63) / 64 * 64;
+                }
+            }
+        }
+        if (copy && total > 0 && weights.alloc(total)) {
+            size_t off = 0;
+            for (const item & it : items) {
+                const size_t b = it.m->in_place_bytes(it.rows);
+                it.m->move_to((uint8_t *) weights.base + off, b);
+                off += (b + 63) / 64 * 64;
+            }
+            own_bytes += total;
+        } else {
+            copy = false;
+        }
+
         kv_f16 = kv_type == GGML_TYPE_F16 || (kv_type != GGML_TYPE_F32 && !all_f32);
         const size_t kv_elems = (size_t) L * 2 * n_ctx * W;
         if (kv_f16) {
@@ -1035,7 +1138,8 @@ struct llama_shadow_cpu::impl {
 
         desc = format("width %d, %d layers, %d heads, %d experts (top-%d, hidden %d), ctx %d, weights %s%s, own KV %s, %d thread(s), %s",
                 W, L, nh, E, K, n_ff, n_ctx,
-                layers[0].up.w32 ? "F32" : "F16", layers[0].up.own.empty() ? " in place" : " (converted)",
+                layers[0].up.w32 ? "F32" : "F16",
+                !layers[0].up.own.empty() ? " (converted)" : copy ? (weights.mapped ? " (private copy, huge pages advised)" : " (private copy)") : " in place",
                 kv_f16 ? "F16" : "F32", pool->size(), g_simd ? "AVX2+FMA+F16C" : "plain loops");
         if (has_kvb) {
             desc += format(", borrow G %d r %d D %d window %d", G, R, D, window);
@@ -1103,9 +1207,33 @@ struct llama_shadow_cpu::impl {
         }
         m_row = (size_t) G * D * (m_type == GGML_TYPE_F16 ? sizeof(ggml_fp16_t) : sizeof(float));
         const size_t bytes = (size_t) L * 2 * n_ctx * m_row;
-        if (mbuf.size() != bytes) {
-            own_bytes += bytes - mbuf.size();
-            mbuf.assign(bytes, 0);
+        if (mbytes != bytes) {
+            mpin.reset();
+            mbuf.clear();
+            mptr = nullptr;
+            ggml_backend_buffer_t kb = lk->layers[0].k->view_src ? lk->layers[0].k->view_src->buffer : lk->layers[0].k->buffer;
+            ggml_backend_dev_t dev = kb ? ggml_backend_buft_get_device(ggml_backend_buffer_get_type(kb)) : nullptr;
+            ggml_backend_buffer_type_t hb = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+            bool pinned = true;
+            if (const char * v = getenv("LLAMA_SHADOW_CPU_PINNED"); v && *v == '0') {
+                pinned = false;
+            }
+            if (hb != nullptr && pinned) {
+                mpin.reset(ggml_backend_buft_alloc_buffer(hb, bytes));
+                if (mpin) {
+                    mptr = (uint8_t *) ggml_backend_buffer_get_base(mpin.get());
+                }
+            }
+            if (mptr == nullptr) {
+                mpin.reset();
+                mbuf.assign(bytes, 0);
+                mptr = mbuf.data();
+            } else {
+                memset(mptr, 0, bytes);
+            }
+            own_bytes += bytes - mbytes;
+            mbytes = bytes;
+            desc += mpin ? ", mirror in pinned host memory" : ", mirror in plain memory";
         }
         int n_caches = 0;
         rope_ff.assign(L, {});
@@ -1183,7 +1311,7 @@ struct llama_shadow_cpu::impl {
                 }
             }
         }
-        ggml_backend_tensor_get_n(g_tensors.data(), mbuf.data(), g_off.data(), g_size.data(), g_doff.data(), g_tensors.size());
+        ggml_backend_tensor_get_n(g_tensors.data(), mptr, g_off.data(), g_size.data(), g_doff.data(), g_tensors.size());
         for (const auto & r : ranges) {
             memset(mhave[r.cache].data() + r.pos0, 1, r.n);
         }
@@ -1349,8 +1477,8 @@ struct llama_shadow_cpu::impl {
         }
         const int lo = borrow_lo(il, pt);
         const int n  = (int) pt - lo;
-        const uint8_t * mk = mbuf.data() + m_at(il, 0, lo);
-        const uint8_t * mv = mbuf.data() + m_at(il, 1, lo);
+        const uint8_t * mk = mptr + m_at(il, 0, lo);
+        const uint8_t * mv = mptr + m_at(il, 1, lo);
         lw.bwo.touch(0, 4096);
         if (m_type == GGML_TYPE_F16) {
             attention((const ggml_fp16_t *) mk, (const ggml_fp16_t *) mv, (size_t) G * D, n, s.bq.data(), H, R, D, src.kq_scale,
