@@ -92,6 +92,19 @@ struct llama_context::shadow_controller {
     bool   table_provisional = false;
     bool   table_pump        = false;   // LLAMA_SHADOW_TABLE_PUMP: issue the first visits' table hints at the sampling hook
     size_t table_pumped      = 0;
+    // LLAMA_SHADOW_PREPUMP=1 (0036): just before a single-token decode is computed, issue the prefetches of the hints the
+    // shadow has released for that token so far, instead of from its visit-0 lookup (where visit 0 can never be on time
+    // and the first visits' copies start a layer late). It pays with a shadow whose first forecasts arrive within the
+    // decode's own setup: the CPU runner (0035) with per-layer release. LLAMA_SHADOW_PREPUMP_WAIT_US (0): wait up to
+    // this long for LLAMA_SHADOW_PREPUMP_VISITS (1) released visits before issuing (the wait is the target's time).
+    bool    prepump          = false;
+    int32_t prepump_wait_us  = 0;
+    int32_t prepump_visits   = 1;
+    size_t  prepump_calls    = 0;
+    size_t  prepump_issued   = 0;
+    size_t  prepump_ready    = 0;       // released visits found at the call, summed
+    int64_t prepump_us       = 0;       // main-thread time in the hook, the wait included
+    std::atomic<int64_t> released_at{ -1 };   // (pos << 16) | visits of the newest chunk the worker released
     float  table_gate      = 0.0f;   // optional extra threshold on table scores before submission
     size_t table_hints     = 0;
     size_t table_seen      = 0;      // sampled tokens found in the table (others use the global fallback)
@@ -491,6 +504,13 @@ struct llama_context::shadow_controller {
             }
             ctrl->chunk_release_us_sum.assign(ctrl->chunk_ends.size(), 0);
             ctrl->chunk_release_n.assign(ctrl->chunk_ends.size(), 0);
+            ctrl->prepump         = env_bool("LLAMA_SHADOW_PREPUMP", false);
+            ctrl->prepump_wait_us = std::max(0, env_int("LLAMA_SHADOW_PREPUMP_WAIT_US", 0));
+            ctrl->prepump_visits  = std::max(1, env_int("LLAMA_SHADOW_PREPUMP_VISITS", 1));
+            if (ctrl->prepump) {
+                LLAMA_LOG_INFO("llama_shadow: prepump = 1: released hints are issued before each single-token decode (wait up to %d us for %d visits)\n",
+                        ctrl->prepump_wait_us, ctrl->prepump_visits);
+            }
 
             // Validate target/shadow contract before activating live hints
             const auto & thp = target_model.hparams;
@@ -799,6 +819,24 @@ struct llama_context::shadow_controller {
     // target thread, before the ubatch's graph is computed: arm the taps' eval callback, or restore the user's
     void before_compute(const llm_graph_result * res, const llama_ubatch & ub, ggml_backend_sched_t sched,
                         ggml_backend_sched_eval_callback user_cb, void * user_ud) {
+        if (prepump && active && cache && !discard_hints && ub.n_tokens == 1 && ub.pos && ub.pos[0] > 0) {
+            const int64_t t0 = ggml_time_us();
+            const int64_t want = ((int64_t) ub.pos[0] << 16) | (int64_t) prepump_visits;
+            auto ready = [&]() {
+                const int64_t r = released_at.load(std::memory_order_acquire);
+                return (r >> 16) == (int64_t) ub.pos[0] ? (int32_t) (r & 0xffff) : 0;
+            };
+            if (prepump_wait_us > 0) {
+                while (released_at.load(std::memory_order_acquire) < want && ggml_time_us() - t0 < prepump_wait_us &&
+                        !worker_failed.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+            }
+            prepump_ready  += (size_t) ready();
+            prepump_issued += cache->pump_live_prefetch(epoch, ub.pos[0] - 1);
+            prepump_calls++;
+            prepump_us += ggml_time_us() - t0;
+        }
         if (taps && !res->t_anchor_taps.empty()) {
             llama_pos pos_end = 0;
             for (uint32_t i = 0; ub.pos && i < ub.n_tokens; ++i) {
@@ -1350,6 +1388,7 @@ struct llama_context::shadow_controller {
             const llama_shadow_chunk_callback on_chunk = [&](const llama_shadow_output & so, int32_t v0, int32_t v1) {
                 submit_range(so, 0, 1, v0, v1);
                 released = v1;
+                released_at.store(((int64_t) j.pos[0] << 16) | (int64_t) v1, std::memory_order_release);
                 if (taps) {
                     stage_latency(v0);
                 }
@@ -1919,6 +1958,12 @@ struct llama_context::shadow_controller {
             LLAMA_LOG_INFO("llama_shadow: table: %zu sampled tokens (%zu in the table, the rest global fallback), %zu table hints accepted, mode = %s, pump = %d (%zu hints issued at the sampling hook)\n",
                     table_tokens, table_seen, table_hints, table_provisional ? "provisional" : table_union ? "union" : "replace",
                     table_pump ? 1 : 0, table_pumped);
+        }
+        if (prepump) {
+            LLAMA_LOG_INFO("llama_shadow: prepump: calls = %zu, prefetches issued = %zu (%.2f per call), released visits at the call = %.2f, main thread = %.4f ms per call\n",
+                    prepump_calls, prepump_issued, prepump_calls ? (double) prepump_issued / prepump_calls : 0.0,
+                    prepump_calls ? (double) prepump_ready / prepump_calls : 0.0,
+                    prepump_calls ? prepump_us / 1000.0 / prepump_calls : 0.0);
         }
         if (!chunk_ends.empty()) {
             std::string rel;
