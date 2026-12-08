@@ -131,6 +131,19 @@ struct llama_shadow::impl {
         mparams.main_gpu     = params.main_gpu;
         mparams.load_mode    = LLAMA_LOAD_MODE_NONE;
 
+        // LLAMA_SHADOW_CPU_EXPERTS=1 (measurement hook, plans/kvb_engine/SHADOW_VRAM.md): the shadow's own expert weights
+        // (ffn_up_exps / ffn_down_exps and their biases, ~94% of a gptoss_shadow) stay in host memory and their ops run
+        // on the CPU backend, as llama.cpp's --cpu-moe does for a target; everything else as n_gpu_layers says
+        llama_model_tensor_buft_override cpu_exps[2] = { { nullptr, nullptr }, { nullptr, nullptr } };
+        if (const char * v = getenv("LLAMA_SHADOW_CPU_EXPERTS"); v && *v && *v != '0') {
+            ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            if (cpu_dev != nullptr) {
+                cpu_exps[0] = { "\\.ffn_(up|down)_exps", ggml_backend_dev_buffer_type(cpu_dev) };
+                mparams.tensor_buft_overrides = cpu_exps;
+                LLAMA_LOG_INFO("llama_shadow: expert weights in host memory, computed on the CPU (LLAMA_SHADOW_CPU_EXPERTS)\n");
+            }
+        }
+
         model_raw = llama_model_load_from_file(gguf_path.c_str(), mparams);
         if (model_raw == nullptr) {
             throw std::runtime_error("llama_shadow: failed to load model from " + gguf_path);
