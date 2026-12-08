@@ -594,12 +594,13 @@ struct llama_shadow::impl {
             read_f32(b.norm, g);
             read_f32(b.norm_b, beta);
             read_f32(b.bq, bq);
-            const int64_t W = b.wq->ne[0], Q = b.wq->ne[1];
-            GGML_ASSERT((int64_t) g.size() == W && (int64_t) beta.size() == W && (int64_t) bq.size() == Q);
+            // a padded shadow (0033) stores Wq with zero columns past the norm's width: those stay zero
+            const int64_t W = b.wq->ne[0], Q = b.wq->ne[1], Wn = (int64_t) g.size();
+            GGML_ASSERT(Wn <= W && (int64_t) beta.size() == Wn && (int64_t) bq.size() == Q);
             for (int64_t j = 0; j < Q; ++j) {
                 double acc = bq[j];
                 float * row = wq.data() + j * W;
-                for (int64_t i = 0; i < W; ++i) {
+                for (int64_t i = 0; i < Wn; ++i) {
                     acc += (double) row[i] * (double) beta[i];
                     row[i] = (float) ((double) row[i] * (double) g[i]);
                 }

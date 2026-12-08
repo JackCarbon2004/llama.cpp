@@ -21,6 +21,7 @@
 #include "ggml.h"
 #include "ggml-backend.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -172,15 +173,18 @@ int main(int argc, char ** argv) {
         n_kv_seen.push_back(r);
     };
 
+    std::vector<double> eval_ms;   // steps: wall time of each one-token shadow eval (0033: quantized-shadow timing)
     if (mode == "steps") {
         for (int s = 0; s < n; ++s) {
             llama_kvb_snapshot(ctx, link.caches);
             record_nkv();
             llama_pos p = s;
+            const int64_t t0 = ggml_time_us();
             if (!shadow->eval(&tokens[s], &p, 1, so)) {
                 fprintf(stderr, "shadow eval failed at %d\n", s);
                 return 1;
             }
+            eval_ms.push_back((ggml_time_us() - t0) / 1000.0);
             keep(s, 1);
             if (s == 0 || getenv("KVB_TRACE")) {
                 fprintf(stderr, "step %d ok\n", s);
@@ -298,7 +302,16 @@ int main(int argc, char ** argv) {
         for (size_t c = 0; c < n_kv_seen.back().size(); ++c) {
             fprintf(f, "%s%u", c ? ", " : "", n_kv_seen.back()[c]);
         }
-        fprintf(f, "], \"evals\": %zu, \"graph_builds\": %zu}\n", n_kv_seen.size(), shadow->last_eval_profile().n_builds);
+        double med = 0.0, mean = 0.0;
+        if (eval_ms.size() > 16) {   // after 16 warm-up steps
+            std::vector<double> e(eval_ms.begin() + 16, eval_ms.end());
+            for (double x : e) { mean += x; }
+            mean /= (double) e.size();
+            std::sort(e.begin(), e.end());
+            med = e[e.size() / 2];
+        }
+        fprintf(f, "], \"evals\": %zu, \"graph_builds\": %zu, \"eval_ms_median\": %.4f, \"eval_ms_mean\": %.4f}\n",
+                n_kv_seen.size(), shadow->last_eval_profile().n_builds, med, mean);
         fclose(f);
     }
     fprintf(stderr, "wrote %s.{logits.f32, kv.f32, json}: n = %d, %d layers, %d experts, mode %s, graph builds %zu\n",

@@ -55,6 +55,16 @@ void llama_model_gptoss_shadow::load_arch_hparams(llama_model_loader & ml) {
     if (const ggml_tensor * up0 = ml.get_tensor_meta("blk.0.ffn_up_exps.weight")) {
         n_ff_exp = (uint32_t) up0->ne[1];
     }
+    // padded input width (0033): a GGUF exported with --pad-to stores every matrix that reads the residual stream with
+    // zero columns from n_embd up to n_in (and the expert hidden width padded the same way), so block quantizations
+    // (Q8_0 / Q4_0: rows of 32) fit a width such as 360; the graph pads the activations to match. Unpadded: n_in = n_embd
+    if (const ggml_tensor * q0 = ml.get_tensor_meta("blk.0.attn_q.weight")) {
+        const int64_t n_in = q0->ne[0];
+        if (n_in < (int64_t) hparams.n_embd || n_in >= (int64_t) hparams.n_embd + 256 || n_ff_exp < hparams.n_embd) {
+            throw std::runtime_error(format("gptoss_shadow: invalid padded width %lld (n_embd %u, expert hidden %u)",
+                    (long long) n_in, hparams.n_embd, n_ff_exp));
+        }
+    }
     for (int i = 0; i < n_phys; ++i) {
         hparams.n_ff_exp_arr[i] = n_ff_exp;
     }
@@ -89,8 +99,14 @@ void llama_model_gptoss_shadow::load_arch_hparams(llama_model_loader & ml) {
     type = LLM_TYPE_UNKNOWN;
 }
 
-void llama_model_gptoss_shadow::load_arch_tensors(llama_model_loader &) {
+void llama_model_gptoss_shadow::load_arch_tensors(llama_model_loader & ml) {
     LLAMA_LOAD_LOCALS;
+
+    // input width of the matrices that read the residual stream: n_embd, or the padded width (0033)
+    int64_t n_in = n_embd;
+    if (const ggml_tensor * q0 = ml.get_tensor_meta("blk.0.attn_q.weight")) {
+        n_in = q0->ne[0];
+    }
 
     tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, (int64_t) n_vocab}, 0);
     pos_embd = create_tensor(tn(LLM_TENSOR_POS_EMBD,   "weight"), {n_embd, n_ctx_train},       0);
@@ -99,18 +115,18 @@ void llama_model_gptoss_shadow::load_arch_tensors(llama_model_loader &) {
         auto & layer = layers[i];
         const int64_t n_ff_exp = hparams.n_ff_exp(i);
 
-        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_embd, n_embd}, 0);
-        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd, n_embd}, 0);
-        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd, n_embd}, 0);
-        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd, n_embd}, 0);
+        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_in, n_embd}, 0);
+        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_in, n_embd}, 0);
+        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_in, n_embd}, 0);
+        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_in, n_embd}, 0);
 
         layer.attn_norm   = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
         layer.attn_norm_b = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "bias",   i), {n_embd}, 0);
         layer.ffn_norm    = create_tensor(tn(LLM_TENSOR_FFN_NORM,  "weight", i), {n_embd}, 0);
         layer.ffn_norm_b  = create_tensor(tn(LLM_TENSOR_FFN_NORM,  "bias",   i), {n_embd}, 0);
 
-        layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", i), {n_embd, n_expert},           0);
-        layer.ffn_up_exps     = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_embd, n_ff_exp, n_expert}, 0);
+        layer.ffn_gate_inp    = create_tensor(tn(LLM_TENSOR_FFN_GATE_INP,  "weight", i), {n_in, n_expert},             0);
+        layer.ffn_up_exps     = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "weight", i), {n_in, n_ff_exp, n_expert},   0);
         layer.ffn_up_exps_b   = create_tensor(tn(LLM_TENSOR_FFN_UP_EXPS,   "bias",   i), {n_ff_exp, n_expert},         0);
         layer.ffn_down_exps   = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
         layer.ffn_down_exps_b = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "bias",   i), {n_embd, n_expert},           0);
@@ -123,7 +139,7 @@ void llama_model_gptoss_shadow::load_arch_tensors(llama_model_loader &) {
             auto & b = kvb[i];
             b.norm   = create_tensor(tn(LLM_TENSOR_KVB_NORM,  "weight", i), {n_embd},      0);
             b.norm_b = create_tensor(tn(LLM_TENSOR_KVB_NORM,  "bias",   i), {n_embd},      0);
-            b.wq     = create_tensor(tn(LLM_TENSOR_KVB_Q,     "weight", i), {n_embd, n_q}, 0);
+            b.wq     = create_tensor(tn(LLM_TENSOR_KVB_Q,     "weight", i), {n_in, n_q},   0);
             b.bq     = create_tensor(tn(LLM_TENSOR_KVB_Q,     "bias",   i), {n_q},         0);
             b.wo     = create_tensor(tn(LLM_TENSOR_KVB_OUT,   "weight", i), {n_q, n_embd}, 0);
             b.bo     = create_tensor(tn(LLM_TENSOR_KVB_OUT,   "bias",   i), {n_embd},      0);
@@ -243,6 +259,11 @@ llama_model_gptoss_shadow::graph::graph(const llm_graph_params & params) : llm_g
         cur = ggml_mul(ctx0, cur, as_f32(w));
         return ggml_add(ctx0, cur, as_f32(b));
     };
+    // padded input width (0033): zero-pad an activation [n_embd, ...] to the weights' input width (a no-op unpadded)
+    const int64_t n_in = model.layers[0].wq->ne[0];
+    auto pad_in = [&](ggml_tensor * x) -> ggml_tensor * {
+        return n_in == n_embd ? x : ggml_pad(ctx0, x, (int) (n_in - n_embd), 0, 0, 0);
+    };
     auto concat_tree = [&](std::vector<ggml_tensor *> items) -> ggml_tensor * {
         GGML_ASSERT(!items.empty());
         while (items.size() > 1) {
@@ -293,9 +314,9 @@ llama_model_gptoss_shadow::graph::graph(const llm_graph_params & params) : llm_g
         ggml_tensor * q;
         if (b.wq_fold) {
             // Wq(g * n + beta) + bq = (Wq diag(g)) n + (Wq beta + bq): the LayerNorm's affine is in the folded weights
-            q = ggml_add(ctx0, shadow_mm(b.wq_fold, ggml_norm(ctx0, x, hparams.f_norm_eps)), b.bq_fold);   // [H*D, T]
+            q = ggml_add(ctx0, shadow_mm(b.wq_fold, pad_in(ggml_norm(ctx0, x, hparams.f_norm_eps))), b.bq_fold);   // [H*D, T]
         } else {
-            ggml_tensor * xn = layer_norm(x, b.norm, b.norm_b);
+            ggml_tensor * xn = pad_in(layer_norm(x, b.norm, b.norm_b));
             q = ggml_add(ctx0, shadow_mm(b.wq, xn), as_f32(b.bq));                         // [H*D, T]
         }
         q = ggml_reshape_3d(ctx0, q, D, H, n_tokens);
@@ -386,14 +407,17 @@ llama_model_gptoss_shadow::graph::graph(const llm_graph_params & params) : llm_g
         const auto & layer = model.layers[il];
 
         // x = x + attn(LN1(x)): q, k, v from one normed input, n_head heads, scale 1/sqrt(head_dim), causal
-        ggml_tensor * xn   = layer_norm(cur, layer.attn_norm, layer.attn_norm_b);
+        ggml_tensor * xn   = pad_in(layer_norm(cur, layer.attn_norm, layer.attn_norm_b));
         ggml_tensor * Qcur = ggml_reshape_3d(ctx0, shadow_mm(layer.wq, xn), n_embd_head_k, n_head,    n_tokens);
         ggml_tensor * Kcur = ggml_reshape_3d(ctx0, shadow_mm(layer.wk, xn), n_embd_head_k, n_head_kv, n_tokens);
         ggml_tensor * Vcur = ggml_reshape_3d(ctx0, shadow_mm(layer.wv, xn), n_embd_head_v, n_head_kv, n_tokens);
         ggml_tensor * delta = build_attn(inp_attn,
-                layer.wo, nullptr, nullptr,
+                n_in == n_embd ? layer.wo : nullptr, nullptr, nullptr,
                 Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
                 1.0f / sqrtf((float) n_embd_head_k), il);
+        if (n_in != n_embd) {   // padded: the heads' output [n_embd, T] is padded before the output projection
+            delta = build_lora_mm(layer.wo, pad_in(delta));
+        }
         if (exact_f32 && delta->op == GGML_OP_MUL_MAT) {
             ggml_prec_set_acc(delta, GGML_PREC_F32);
         }
@@ -404,7 +428,7 @@ llama_model_gptoss_shadow::graph::graph(const llm_graph_params & params) : llm_g
         }
 
         // h = LN2(x); router logits; the shadow's own tiny experts on its own top-k
-        ggml_tensor * h      = layer_norm(cur, layer.ffn_norm, layer.ffn_norm_b);
+        ggml_tensor * h      = pad_in(layer_norm(cur, layer.ffn_norm, layer.ffn_norm_b));   // [n_in, T]
         ggml_tensor * logits = build_lora_mm(layer.ffn_gate_inp, h);   // [E, T], F32 acc via expert_router_f32
         cb(logits, "shadow_route_logits", il);
 
@@ -413,7 +437,7 @@ llama_model_gptoss_shadow::graph::graph(const llm_graph_params & params) : llm_g
         ggml_tensor * weights = ggml_soft_max(ctx0, ggml_reshape_2d(ctx0, top_logits, n_expert_used, n_tokens));
         weights = ggml_reshape_3d(ctx0, weights, 1, n_expert_used, n_tokens);
 
-        ggml_tensor * h3 = ggml_reshape_3d(ctx0, h, n_embd, 1, n_tokens);
+        ggml_tensor * h3 = ggml_reshape_3d(ctx0, h, n_in, 1, n_tokens);
         ggml_tensor * up = shadow_mm_id(layer.ffn_up_exps, h3, selected);
         up = ggml_add_id(ctx0, up, as_f32(layer.ffn_up_exps_b), selected);
         up = ggml_gelu_erf(ctx0, up);

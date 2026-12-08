@@ -337,6 +337,12 @@ static bool tensor_allows_quantization(const llama_model_quantize_params * param
     if (arch == LLM_ARCH_INKLING2_SHADOW) {
         quantize &= name.rfind("anchor.", 0) == std::string::npos;
     }
+    // gptoss_shadow (0033): the borrow's query projection stays F16 so llama_shadow can fold the borrow LayerNorm into it,
+    // and the token embedding (host memory, read by get_rows; its rows are the unpadded width) stays as exported
+    if (arch == LLM_ARCH_GPTOSS_SHADOW) {
+        quantize &= name.find("kvb_q.weight") == std::string::npos;
+        quantize &= name != LLM_TN(arch)(LLM_TENSOR_TOKEN_EMBD, "weight");
+    }
 
     // zaya1: the top-1 router and the grouped conv kernels stay F32
     if (arch == LLM_ARCH_ZAYA1) {
