@@ -932,6 +932,7 @@ struct llama_shadow_cpu::impl {
     ggml_backend_buffer_ptr mpin;
     uint8_t *               mptr   = nullptr;
     size_t                  mbytes = 0;
+    bool                    batched_read = false;   // LLAMA_SHADOW_CPU_BATCHED_READ: large reads through the batched call too
     std::vector<std::vector<uint8_t>> mhave;        // [cache][n_ctx]: the position's rows of that cache are mirrored
     std::vector<std::vector<float>>   rope_ff;      // [L]: the target's rotary frequency factors, when it has any
     // scratch of mirror_update
@@ -1218,6 +1219,9 @@ struct llama_shadow_cpu::impl {
             if (const char * v = getenv("LLAMA_SHADOW_CPU_PINNED"); v && *v == '0') {
                 pinned = false;
             }
+            if (const char * v = getenv("LLAMA_SHADOW_CPU_BATCHED_READ"); v && *v && *v != '0') {
+                batched_read = true;
+            }
             if (hb != nullptr && pinned) {
                 mpin.reset(ggml_backend_buft_alloc_buffer(hb, bytes));
                 if (mpin) {
@@ -1311,7 +1315,21 @@ struct llama_shadow_cpu::impl {
                 }
             }
         }
-        ggml_backend_tensor_get_n(g_tensors.data(), mptr, g_off.data(), g_size.data(), g_doff.data(), g_tensors.size());
+        // A token's rows (72 reads of ~1 KiB) go out as one batched call: a queue of asynchronous copies and one wait. A
+        // prefill's ranges are read one by one: for large reads the batched call first tries to register the destination
+        // span with the device, which fails on memory that is already pinned and showed as a brief ~390 MiB transient
+        // in the device's used memory (nvidia-smi) at each prompt. LLAMA_SHADOW_CPU_BATCHED_READ=1: always batched.
+        bool big = false;
+        for (size_t sz : g_size) {
+            big = big || sz > (size_t) 64 * 1024;
+        }
+        if (big && !batched_read) {
+            for (size_t i = 0; i < g_tensors.size(); ++i) {
+                ggml_backend_tensor_get(g_tensors[i], mptr + g_doff[i], g_off[i], g_size[i]);
+            }
+        } else {
+            ggml_backend_tensor_get_n(g_tensors.data(), mptr, g_off.data(), g_size.data(), g_doff.data(), g_tensors.size());
+        }
         for (const auto & r : ranges) {
             memset(mhave[r.cache].data() + r.pos0, 1, r.n);
         }
