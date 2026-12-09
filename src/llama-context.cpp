@@ -51,6 +51,11 @@ struct llama_context::shadow_controller {
         bool                     slide        = false;  // clear the shadow's KV and move to off before this job
         // KV-borrow (0028): the target cache's cells when the job was made (main thread); the eval reads only these
         std::vector<llama_kvb_cache_state> kvb;
+        // CPU runner (0039): every K/V row the job reads is already in the host mirror (copied on the main thread),
+        // so its eval never reads the target's cache; hint_last: a job of several tokens the target has passed, merged
+        // while the worker was busy; only its last token's forecasts are submitted
+        bool                     kvb_mirrored = false;
+        bool                     hint_last    = false;
     };
 
     // KV-borrow (0028, llama-kvb.h): a borrow shadow reads the target's own KV cache (views of its storage, same
@@ -74,6 +79,18 @@ struct llama_context::shadow_controller {
     llama_pos                kvb_running_pos   = -1;  // first position of the job the worker is running (under mtx)
     size_t                   kvb_order_waits   = 0;   // target ubatches that waited for an older borrow job
     int64_t                  kvb_order_wait_us = 0;
+    // LLAMA_SHADOW_PREFILL_ASYNC (0039, on by default; CPU runner with KV-borrow only): the jobs of a decoded ubatch
+    // (a prompt) no longer hold the target until the shadow has evaluated them. Their K/V rows are copied into the
+    // runner's host mirror on the main thread (after_ubatch), the shadow evaluates them in the background, and the
+    // target decodes on by demand loading. Tokens sampled while the worker is busy are mirrored the same way and
+    // merged into one job without hints (but for its last token), so the shadow catches up in one batched eval. A
+    // mirrored job never reads the device, so no target ubatch waits for it (kvb_wait_older).
+    bool                     prefill_async     = true;
+    bool                     kvb_async         = false;  // prefill_async, a borrow shadow on the CPU runner, not sync
+    size_t                   async_premirrors  = 0;      // jobs mirrored on the main thread
+    size_t                   async_merged      = 0;      // sampled tokens merged into a pending job
+    size_t                   catchup_tokens    = 0;      // under mtx: tokens of merged jobs, and their eval time
+    int64_t                  catchup_us        = 0;
 
     llama_moe_cache *             cache = nullptr;
     std::unique_ptr<llama_shadow> shadow;
@@ -393,6 +410,7 @@ struct llama_context::shadow_controller {
             ctrl->sync_mode     = env_bool("LLAMA_SHADOW_SYNC", false);
             ctrl->discard_hints = env_bool("LLAMA_SHADOW_DISCARD", false);
             ctrl->max_behind    = std::max(0, env_int("LLAMA_SHADOW_MAX_BEHIND", 8));
+            ctrl->prefill_async = env_bool("LLAMA_SHADOW_PREFILL_ASYNC", true);
             ctrl->gate          = std::max(0.0f, env_float("LLAMA_SHADOW_GATE", 0.0f));
 
             const size_t queue_cap = (size_t) std::max(64, env_int("LLAMA_SHADOW_QUEUE_CAP", 1024));
@@ -989,6 +1007,20 @@ struct llama_context::shadow_controller {
         bool too_far_behind = false;
         {
             std::lock_guard<std::mutex> lock(mtx);
+            // 0039: a sampled token behind a pending token job joins it (one batched eval when the worker is free)
+            job * b = kvb_async && j.kvb_mirrored && j.submit_hints && !j.slide && j.tokens.size() == 1 &&
+                    !pending_jobs.empty() ? &pending_jobs.back() : nullptr;
+            if (b != nullptr && b->kvb_mirrored && !b->slide && b->epoch == j.epoch && b->off == j.off &&
+                    b->generation == j.generation && !b->pos.empty() && b->pos.back() + 1 == j.pos[0] &&
+                    (b->hint_last || (b->submit_hints && b->tokens.size() == 1))) {
+                b->tokens.push_back(j.tokens[0]);
+                b->pos.push_back(j.pos[0]);
+                b->kvb          = std::move(j.kvb);
+                b->submit_hints = false;
+                b->hint_last    = true;
+                async_merged++;
+                return;
+            }
             const size_t outstanding = pending_jobs.size() + (worker_busy ? 1 : 0);
             if (max_behind > 0 && outstanding >= (size_t) max_behind) {
                 behind_drops++;
@@ -1080,6 +1112,16 @@ struct llama_context::shadow_controller {
         j.generation   = 1;
         j.off          = pos_off;
         kvb_snapshot(j);
+        if (kvb_async) {
+            bool busy = false;
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                busy = worker_busy || !pending_jobs.empty();
+            }
+            if (busy) {
+                kvb_premirror(j, pos);   // the job reads rows below pos; the worker would read them too late
+            }
+        }
         enqueue_or_run(std::move(j));
 
         hook_overhead_us += ggml_time_us() - t0;
@@ -1266,7 +1308,7 @@ struct llama_context::shadow_controller {
         bool   hint_fail = false;
         // hints of token t, visits [v0, v1), from the eval output as it stands
         auto submit_range = [&](const llama_shadow_output & so, int32_t t_begin, int32_t t_end, int32_t v0, int32_t v1) {
-            if (!(j.submit_hints && cache && j.epoch == active_epoch.load(std::memory_order_acquire))) {
+            if (!((j.submit_hints || j.hint_last) && cache && j.epoch == active_epoch.load(std::memory_order_acquire))) {
                 return;
             }
             const int32_t n_vis  = so.n_visits;
@@ -1413,22 +1455,28 @@ struct llama_context::shadow_controller {
             worker_failed.store(true, std::memory_order_release);
             return;
         }
-        if (hint_dump && j.submit_hints && j.tokens.size() == 1 && j.epoch == active_epoch.load(std::memory_order_acquire)) {
+        // the dump has every decoded token's forecasts: a merged job's (0039) too, though only its last are submitted
+        if (hint_dump && ((j.submit_hints && j.tokens.size() == 1) || j.hint_last) &&
+                j.epoch == active_epoch.load(std::memory_order_acquire)) {
             const int32_t n_vis = scratch_out.n_visits, k = scratch_out.n_expert_used;
             std::vector<float> sc;
-            std::fwrite(&j.pos[0], sizeof(int32_t), 1, hint_dump);
-            for (int32_t v = 0; v < n_vis; ++v) {
-                const size_t base = (size_t) v * k;
-                if (calib) {
-                    calib->hint_scores(scratch_out, 0, v, sc);
-                } else {
-                    sc.assign(scratch_out.scores.data() + base, scratch_out.scores.data() + base + k);
+            for (int32_t t = 0; t < scratch_out.n_tokens; ++t) {
+                std::fwrite(&j.pos[t], sizeof(int32_t), 1, hint_dump);
+                for (int32_t v = 0; v < n_vis; ++v) {
+                    const size_t base = ((size_t) t * n_vis + v) * k;
+                    if (calib) {
+                        calib->hint_scores(scratch_out, t, v, sc);
+                    } else {
+                        sc.assign(scratch_out.scores.data() + base, scratch_out.scores.data() + base + k);
+                    }
+                    std::fwrite(scratch_out.ids.data() + base, sizeof(int32_t), k, hint_dump);
+                    std::fwrite(sc.data(), sizeof(float), k, hint_dump);
                 }
-                std::fwrite(scratch_out.ids.data() + base, sizeof(int32_t), k, hint_dump);
-                std::fwrite(sc.data(), sizeof(float), k, hint_dump);
             }
         }
-        if (released < scratch_out.n_visits) {
+        if (j.hint_last) {
+            submit_range(scratch_out, scratch_out.n_tokens - 1, scratch_out.n_tokens, 0, scratch_out.n_visits);
+        } else if (released < scratch_out.n_visits) {
             if (released > 0) {
                 submit_range(scratch_out, 0, 1, released, scratch_out.n_visits);
             } else {
@@ -1444,6 +1492,9 @@ struct llama_context::shadow_controller {
         if (j.slide) {
             slides++;
             slide_us += dt;
+        } else if (j.hint_last) {
+            catchup_tokens += j.tokens.size();
+            catchup_us     += dt;
         } else if (!j.submit_hints && j.tokens.size() > 1) {
             prefill_tokens += j.tokens.size();
             prefill_us     += dt;
@@ -1544,6 +1595,7 @@ struct llama_context::shadow_controller {
             (void) target_sched;
             kvb_ctx   = ctx;
             kvb_on    = true;
+            kvb_async = prefill_async && on_cpu && !sync_mode;
             shadow->set_kv_borrow(&kvb_link);
             LLAMA_LOG_INFO("llama_shadow: KV-borrow linked (G = %d, D = %d, r = %d, window = %d%s): %s\n",
                     shadow->kvb_kv_heads(), shadow->kvb_head_dim(), shadow->kvb_queries(), shadow->kvb_window(),
@@ -1562,6 +1614,16 @@ struct llama_context::shadow_controller {
         }
     }
 
+    // 0039 (main thread): copy the rows below p_end the job's snapshot admits into the runner's mirror
+    bool kvb_premirror(job & j, llama_pos p_end) {
+        if (!kvb_async || j.kvb.empty() || !shadow->kvb_mirror(j.kvb, p_end)) {
+            return false;
+        }
+        j.kvb_mirrored = true;
+        async_premirrors++;
+        return true;
+    }
+
     // KV-borrow (main thread, right after the target queued a ubatch): release the jobs of that ubatch, then wait for
     // them, so the next target ubatch cannot reuse a sliding-window cell they read
     // KV-borrow (main thread, before the target computes a ubatch starting at p0): wait until no job for a position < p0
@@ -1575,7 +1637,7 @@ struct llama_context::shadow_controller {
                 return true;
             }
             for (const auto & q : pending_jobs) {
-                if (!q.pos.empty() && q.pos.front() < p0) {
+                if (!q.kvb_mirrored && !q.pos.empty() && q.pos.front() < p0) {
                     return true;
                 }
             }
@@ -1607,12 +1669,18 @@ struct llama_context::shadow_controller {
         ggml_backend_sched_synchronize(kvb_ctx->get_sched());   // the ubatch's K/V are in the cache
         std::vector<job> jobs;
         jobs.swap(kvb_deferred);
+        bool hold = !kvb_async;
         for (auto & j : jobs) {
             kvb_snapshot(j);
             kvb_deferred_jobs++;
+            if (kvb_async && !(!j.pos.empty() && kvb_premirror(j, j.pos.back() + 1))) {
+                hold = true;   // not mirrored: the job reads the cache itself, as before
+            }
             enqueue_or_run(std::move(j));
         }
-        wait_worker_idle();
+        if (hold) {
+            wait_worker_idle();
+        }
         kvb_wait_us += ggml_time_us() - t0;
     }
 
@@ -1886,7 +1954,7 @@ struct llama_context::shadow_controller {
                 j = std::move(pending_jobs.front());
                 pending_jobs.pop_front();
                 worker_busy = true;
-                kvb_running_pos = j.pos.empty() ? -1 : j.pos.front();
+                kvb_running_pos = j.pos.empty() || j.kvb_mirrored ? -1 : j.pos.front();
             }
 
             execute_job(j);
@@ -1927,6 +1995,15 @@ struct llama_context::shadow_controller {
                     kvb_snapshots, kvb_deferred_jobs, kvb_wait_us / 1000.0);
             LLAMA_LOG_INFO("llama_shadow: KV-borrow: target ubatches that waited for an older borrow job = %zu (%.2f ms in all)\n",
                     kvb_order_waits, kvb_order_wait_us / 1000.0);
+            size_t cu_tok = 0;
+            int64_t cu_us = 0;
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                cu_tok = catchup_tokens;
+                cu_us  = catchup_us;
+            }
+            LLAMA_LOG_INFO("llama_shadow: KV-borrow: prefill async = %d, jobs mirrored on the main thread = %zu, sampled tokens merged = %zu, catch-up evals = %zu tokens in %.2f ms\n",
+                    kvb_async ? 1 : 0, async_premirrors, async_merged, cu_tok, cu_us / 1000.0);
         }
         if (shadow && shadow->on_cpu_runner()) {
             LLAMA_LOG_INFO("llama_shadow: cpu runner: %s\n", shadow->cpu_runner_summary().c_str());

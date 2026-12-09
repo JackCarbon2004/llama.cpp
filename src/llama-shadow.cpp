@@ -1477,6 +1477,10 @@ bool llama_shadow::kvb_sliding(int32_t il) const {
     return g && il >= 0 && (size_t) il < g->kvb_sliding.size() && g->kvb_sliding[il] != 0;
 }
 void llama_shadow::set_kv_borrow(llama_kvb_link * link) { pimpl->set_kv_borrow(link); }
+bool llama_shadow::kvb_mirror(const std::vector<llama_kvb_cache_state> & caches, llama_pos p_end) {
+    const auto * g = pimpl->gptoss();
+    return pimpl->cpu && g && g->has_kvb() && pimpl->pos_offset == 0 && pimpl->cpu->mirror(caches, p_end);
+}
 llama_pos llama_shadow::pos_offset() const { return pimpl->pos_offset; }
 
 int32_t  llama_shadow::n_visits()      const { return pimpl->shadow_model->n_visits(); }
@@ -1522,13 +1526,14 @@ std::string llama_shadow::cpu_runner_summary() const {
     const auto c = pimpl->cpu->stats();
     const double ne = c.evals ? 1000.0 * (double) c.evals : 1.0;
     return format("evals = %llu (%.3f ms each: q/k/v %.3f, attention %.3f, borrow %.3f, router %.3f, experts %.3f; first forecast after %.3f ms), "
-                  "K/V readback = %llu calls, %llu rows, %.2f MiB, %.3f ms per call, "
+                  "K/V readback = %llu calls, %llu rows, %.2f MiB, %.3f ms per call (on the target's thread: %llu calls, %llu rows, %.2f ms in all), "
                   "prefill = %llu tokens in %.2f ms, own host memory = %.2f MiB; %s",
             (unsigned long long) c.evals, c.evals ? c.eval_us / 1000.0 / c.evals : 0.0,
             c.phase_us[0] / ne, c.phase_us[1] / ne, c.phase_us[2] / ne, c.phase_us[3] / ne, c.phase_us[4] / ne,
             c.evals ? c.first_us / 1000.0 / c.evals : 0.0,
             (unsigned long long) c.mirror_calls, (unsigned long long) c.mirror_rows, c.mirror_bytes / (1024.0 * 1024.0),
             c.mirror_calls ? c.mirror_us / 1000.0 / c.mirror_calls : 0.0,
+            (unsigned long long) c.premirror_calls, (unsigned long long) c.premirror_rows, c.premirror_us / 1000.0,
             (unsigned long long) c.prefill_tok, c.prefill_us / 1000.0, pimpl->cpu->host_bytes() / (1024.0 * 1024.0),
             pimpl->cpu->describe().c_str());
 }

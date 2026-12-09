@@ -235,6 +235,9 @@ public:
     LLAMA_API int32_t kvb_window()   const;
     LLAMA_API bool    kvb_sliding(int32_t il) const;
     LLAMA_API void    set_kv_borrow(struct llama_kvb_link * link);
+    // CPU runner (0039): copy the target's K/V rows below p_end of the snapshot's cells into the host mirror now, on the
+    // caller's (the target's) thread; false when the shadow is not a borrow shadow on the runner or the read failed
+    LLAMA_API bool    kvb_mirror(const std::vector<struct llama_kvb_cache_state> & caches, llama_pos p_end);
 
     LLAMA_API size_t vram_weights_bytes() const;
     LLAMA_API size_t vram_kv_bytes()      const;

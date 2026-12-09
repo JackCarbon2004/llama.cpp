@@ -950,6 +950,7 @@ struct llama_shadow_cpu::impl {
     uint64_t *  tph = nullptr;   // the phase timers while a single-token eval is in route()
     std::string desc;
     std::mutex  mtx;   // eval against clear_kv / set_kv_borrow
+    std::mutex  mmtx;  // the mirror's readbacks (an eval's against mirror()'s, 0039); taken after mtx
 
     size_t kv_at(int l, int w, int pos) const { return (((size_t) l * 2 + w) * n_ctx + pos) * W; }
     size_t m_at(int l, int w, int pos) const { return (((size_t) l * 2 + w) * n_ctx + pos) * m_row; }
@@ -1261,7 +1262,8 @@ struct llama_shadow_cpu::impl {
 
     // Reads back the rows of every snapshot cell whose position is below p_end and not mirrored yet: all layers, K and
     // V, in one batched call (CUDA: one hand-off).
-    bool mirror_update(llama_pos p_end) {
+    bool mirror_update(llama_pos p_end, const std::vector<llama_kvb_cache_state> & caches, bool pre = false) {
+        std::lock_guard<std::mutex> mg(mmtx);
         const int64_t t0 = ggml_time_us();
         g_tensors.clear();
         g_off.clear();
@@ -1269,13 +1271,13 @@ struct llama_shadow_cpu::impl {
         g_doff.clear();
         struct range { int cache; uint32_t cell0; llama_pos pos0; uint32_t n; };
         std::vector<range> ranges;
-        if (link->caches.size() < mhave.size()) {
-            LLAMA_LOG_ERROR("%s: the snapshot has %zu caches, the link %zu\n", __func__, link->caches.size(), mhave.size());
+        if (caches.size() < mhave.size()) {
+            LLAMA_LOG_ERROR("%s: the snapshot has %zu caches, the link %zu\n", __func__, caches.size(), mhave.size());
             return false;
         }
         size_t rows = 0;
         for (int c = 0; c < (int) mhave.size(); ++c) {
-            const auto & st = link->caches[c];
+            const auto & st = caches[c];
             auto & have = mhave[c];
             for (uint32_t j = 0; j < st.n_kv && j < st.cell_pos.size(); ++j) {
                 const llama_pos q = st.cell_pos[j];
@@ -1337,6 +1339,11 @@ struct llama_shadow_cpu::impl {
         cnt.mirror_rows  += rows;
         cnt.mirror_bytes += bytes;
         cnt.mirror_us    += (uint64_t) (ggml_time_us() - t0);
+        if (pre) {
+            cnt.premirror_calls++;
+            cnt.premirror_rows += rows;
+            cnt.premirror_us   += (uint64_t) (ggml_time_us() - t0);
+        }
         return true;
     }
 
@@ -1637,7 +1644,7 @@ struct llama_shadow_cpu::impl {
                 LLAMA_LOG_ERROR("%s: the mirror covers target positions below %d without an offset\n", __func__, n_ctx);
                 return false;
             }
-            if (!mirror_update(pt_end)) {
+            if (!mirror_update(pt_end, link->caches)) {
                 return false;
             }
             for (int32_t t = 0; t < T; ++t) {
@@ -1755,6 +1762,7 @@ struct llama_shadow_cpu::impl {
 
     void clear() {
         std::lock_guard<std::mutex> g(mtx);
+        std::lock_guard<std::mutex> mg(mmtx);
         n_filled = 0;
         for (auto & h : mhave) {
             std::fill(h.begin(), h.end(), (uint8_t) 0);
@@ -1785,12 +1793,19 @@ bool llama_shadow_cpu::eval(const llama_token * tokens, const llama_pos * pos, i
 
 void llama_shadow_cpu::clear_kv() { p->clear(); }
 
+bool llama_shadow_cpu::mirror(const std::vector<llama_kvb_cache_state> & caches, llama_pos p_end) {
+    // the link is set once, before the first eval; the rows read here are of positions no running eval is reading
+    // from the device (it reads below its own positions, and those are mirrored first under mmtx)
+    return p->link != nullptr && p->mirror_update(std::min<llama_pos>(p_end, p->n_ctx), caches, true);
+}
+
 bool llama_shadow_cpu::set_kv_borrow(const llama_kvb_link * link, std::string & err) { return p->set_link(link, err); }
 
 size_t llama_shadow_cpu::host_bytes() const { return p->own_bytes; }
 
 llama_shadow_cpu::counters llama_shadow_cpu::stats() const {
     std::lock_guard<std::mutex> g(p->mtx);
+    std::lock_guard<std::mutex> mg(p->mmtx);
     return p->cnt;
 }
 

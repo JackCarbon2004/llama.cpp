@@ -43,6 +43,9 @@ public:
         uint64_t mirror_calls = 0;
         uint64_t mirror_rows  = 0;   // positions read back
         uint64_t mirror_bytes = 0;
+        uint64_t premirror_us    = 0;   // of the mirror totals: readbacks made by mirror(), on the caller's thread
+        uint64_t premirror_calls = 0;
+        uint64_t premirror_rows  = 0;
         uint64_t first_us     = 0;   // single-token evals: eval start to the first router's forecast
         uint64_t prefill_us   = 0;
         uint64_t prefill_tok  = 0;
@@ -59,6 +62,11 @@ public:
     // As llama_shadow::eval. Positions must continue the cached ones (the next position after the last evaluated).
     bool eval(const llama_token * tokens, const llama_pos * pos, int32_t n_tokens, llama_shadow_output & out, const eval_opts & opts);
     void clear_kv();
+
+    // KV-borrow (0039): reads back the rows of every cell of `caches` (a snapshot of the target's cells) at a position
+    // below p_end that the mirror does not hold yet. For the thread that decodes with the target, between its decodes;
+    // it does not wait for a running eval. An eval whose rows are all mirrored never reads the device.
+    bool mirror(const std::vector<struct llama_kvb_cache_state> & caches, llama_pos p_end);
 
     // KV-borrow: the link whose snapshot (link->caches) each eval reads; null unlinks. False (err set) when the target's
     // cache is not one the mirror covers (K/V other than F16 / F32, transposed V, rotated caches).
